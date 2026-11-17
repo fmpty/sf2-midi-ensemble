@@ -4,11 +4,23 @@
 import { DRUM_NOTES } from './gm.js';
 import { buildPracticeNoteList, practiceIdForEvent } from './performance-midi.js';
 import { isMobile } from './platform.js';
+import {
+    JIANPU_COLOR_MODE,
+    accidentalWeightClass,
+    durationBgClass,
+    melodicDigitText,
+    netOctave,
+    octaveColorClass,
+} from './jianpu-color.js';
 
 const MAX_NOTES_PER_LANE = isMobile() ? 650 : 1200;
 const LANE_LABEL_W = 96;
 const MEASURE_MS = 2000;
 const BEAT_MS = 500;
+const DUR_RANK = { sixteenth: 1, eighth: 2, quarter: 3, dotted: 4, half: 5, whole: 6 };
+/** 横向格宽余量：字块左右内边距 */
+const SLOT_PAD_PX = JIANPU_COLOR_MODE ? 14 : 4;
+const SLOT_CELL_PAD_PX = 2;
 const CHORD_MS = 48;
 /** 单音 + 高低音点的基准行高（px） */
 const LANE_BASE_H = 46;
@@ -26,6 +38,105 @@ const MAX_TRACKS_PER_PAGE = isMobile() ? 8 : 12;
 const TRACKS_PER_VIEW_FALLBACK = isMobile() ? 2 : 3;
 
 const MAJOR = [0, 2, 4, 5, 7, 9, 11];
+
+function noteSlotTargetPx(dense) {
+    return eventMinWidth(dense, 1) + SLOT_PAD_PX;
+}
+
+/**
+ * 小节内格子数：令每格宽度 ≈ 单音字块宽，在可用宽度内尽量密。
+ * @returns {{ slotsPerMeasure: number, slotPx: number, gridMs: number, measW: number }}
+ */
+function computeMeasureGrid(ppm, dense) {
+    const measW = MEASURE_MS * ppm;
+    const usable = Math.max(24, measW - MEASURE_GUTTER);
+    const targetPx = noteSlotTargetPx(dense) + SLOT_CELL_PAD_PX * 2;
+    let slots = Math.floor(usable / targetPx);
+    slots = Math.max(8, Math.min(160, slots));
+    let slotPx = usable / slots;
+    while (slots > 8 && slotPx + 0.5 < targetPx) {
+        slots -= 1;
+        slotPx = usable / slots;
+    }
+    const gridMs = MEASURE_MS / slots;
+    return { slotsPerMeasure: slots, slotPx, gridMs, measW, targetPx };
+}
+
+function snapMsToGrid(ms, gridMs) {
+    const g = Math.max(8, gridMs);
+    return Math.max(0, Math.round((ms | 0) / g) * g);
+}
+
+function measureGridSlot(ms, measureIndex, grid) {
+    const rel = snapMsToGrid(ms, grid.gridMs) - measureIndex * MEASURE_MS;
+    const slot = Math.round(rel / grid.gridMs);
+    return Math.max(0, Math.min(grid.slotsPerMeasure - 1, slot));
+}
+
+function pickDurKeyForBatches(batches) {
+    let best = 'quarter';
+    let r = 0;
+    for (const b of batches) {
+        const rk = DUR_RANK[b.durKey] || 3;
+        if (rk > r) {
+            r = rk;
+            best = b.durKey;
+        }
+    }
+    return best;
+}
+
+/** 同一拍网格格内音符合并为单格竖排，避免上下多行叠压 */
+function groupGridCells(batches, mi, grid) {
+    const map = new Map();
+    for (const b of batches) {
+        const slot = measureGridSlot(b.ms, mi, grid);
+        if (!map.has(slot)) {
+            map.set(slot, { slot, ms: snapMsToGrid(b.ms, grid.gridMs), batches: [], notes: [] });
+        }
+        const cell = map.get(slot);
+        cell.batches.push(b);
+        cell.ms = Math.min(cell.ms, snapMsToGrid(b.ms, grid.gridMs));
+        for (const n of b.batch) cell.notes.push(n);
+    }
+    return [...map.values()].sort((a, c) => a.slot - c.slot);
+}
+
+function appendNotesToEvent(ev, notes, durKey, tonic, routeForChannel, dense) {
+    const sorted = notes.slice().sort((a, b) => (b.a | 0) - (a.a | 0));
+    if (sorted.length >= 2) {
+        ev.classList.add(`jp-event-stack-${Math.min(8, sorted.length)}`);
+    }
+    if (sorted.length >= DENSE_CHORD_N || dense) {
+        ev.classList.add('jp-event-dense');
+    }
+    if (sorted.length === 1) {
+        const e = sorted[0];
+        const route = routeForChannel(e.ch | 0, e.drum);
+        if (route.isDrum || e.drum) {
+            const txt = DRUM_NOTES[e.a | 0] || String(e.a | 0);
+            ev.appendChild(buildNoteEl(null, durKey, { drum: true, drumText: txt }));
+        } else {
+            const midi = (e.a | 0) + (route.transpose || 0);
+            ev.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
+        }
+        return;
+    }
+    const chord = document.createElement('span');
+    chord.className = 'jp-chord';
+    if (sorted.length >= DENSE_CHORD_N) chord.classList.add('jp-chord-dense');
+    for (const e of sorted) {
+        const route = routeForChannel(e.ch | 0, e.drum);
+        const midi = (e.a | 0) + (route.transpose || 0);
+        if (route.isDrum || e.drum) {
+            const txt = DRUM_NOTES[e.a | 0] || String(e.a | 0);
+            chord.appendChild(buildNoteEl(null, durKey, { drum: true, drumText: txt }));
+        } else {
+            chord.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
+        }
+    }
+    ev.appendChild(chord);
+}
 
 function eventMinWidth(dense, chordSize) {
     if (dense || chordSize >= DENSE_CHORD_N) return 14;
@@ -101,13 +212,14 @@ function guessKey(pitches) {
     return best;
 }
 
-/** @returns {{ digit: string, high: number, low: number, acc: boolean }} */
+/** @returns {{ digit: string, high: number, low: number, acc: boolean, accDir: 'sharp'|'flat'|null }} */
 function glyph(midiNum, tonic) {
     const n = clampMidi(midiNum);
     const rel = ((n % 12) - tonic + 12) % 12;
-    const oct = Math.floor(n / 12) - 4;
+    const oct = Math.floor(n / 12) - 5;
     let digit;
     let acc = false;
+    let accDir = null;
     const i = MAJOR.indexOf(rel);
     if (i >= 0) digit = String(i + 1);
     else {
@@ -122,12 +234,17 @@ function glyph(midiNum, tonic) {
         });
         digit = String(ni + 1);
         acc = true;
+        const base = MAJOR[ni];
+        const up = (rel - base + 12) % 12;
+        accDir = up === 1 ? 'sharp' : 'flat';
     }
+    const accMark = acc ? (accDir === 'flat' ? '♭' : '♯') : '';
     return {
-        digit: acc ? `${digit}♯` : digit,
+        digit: acc ? `${digit}${accMark}` : digit,
         high: Math.min(Math.max(oct, 0), 3),
         low: oct < 0 ? Math.min(-oct, 3) : 0,
         acc,
+        accDir,
     };
 }
 
@@ -141,45 +258,73 @@ function durClassFromGap(gapMs) {
     return 'sixteenth';
 }
 
+function appendOctaveDots(stack, count, place) {
+    const n = count | 0;
+    if (n <= 0) return;
+    const wrap = document.createElement('span');
+    wrap.className = `${place} jp-oct-wrap`;
+    wrap.textContent = '·'.repeat(n);
+    wrap.setAttribute('aria-hidden', 'true');
+    stack.appendChild(wrap);
+}
+
 function buildNoteEl(g, durKey, { drum = false, drumText = '' } = {}) {
     const note = document.createElement('span');
     note.className = `jp-note dur-${durKey}${drum ? ' drum' : ''}`;
+    if (JIANPU_COLOR_MODE) note.classList.add('jp-color-note');
     if (drum) {
         const core = document.createElement('span');
         core.className = 'jp-n';
         core.textContent = drumText || '?';
         note.appendChild(core);
+        if (JIANPU_COLOR_MODE) note.classList.add('jp-oct-drum');
         return note;
     }
-    if (g.high) {
-        const h = document.createElement('span');
-        h.className = 'jp-high';
-        h.textContent = '·'.repeat(g.high);
-        note.appendChild(h);
+
+    note.classList.add(octaveColorClass(netOctave(g)));
+    note.classList.add(durationBgClass(durKey));
+    const accCls = accidentalWeightClass(g);
+    if (accCls) note.classList.add(accCls);
+
+    const head = document.createElement('span');
+    head.className = 'jp-head';
+    const stack = document.createElement('span');
+    stack.className = 'jp-n-stack jp-pitch-bg';
+    if (!JIANPU_COLOR_MODE) {
+        appendOctaveDots(stack, g.high, 'jp-high');
     }
     const core = document.createElement('span');
     core.className = 'jp-n';
-    core.textContent = g.digit;
-    note.appendChild(core);
-    if (g.low) {
-        const lo = document.createElement('span');
-        lo.className = 'jp-low';
-        lo.textContent = '·'.repeat(g.low);
-        note.appendChild(lo);
+    core.textContent = melodicDigitText(g);
+    stack.appendChild(core);
+    if (!JIANPU_COLOR_MODE) {
+        appendOctaveDots(stack, g.low, 'jp-low');
     }
-    if (durKey === 'eighth' || durKey === 'sixteenth') {
-        const ul = document.createElement('span');
-        ul.className = 'jp-ul';
-        note.appendChild(ul);
-        if (durKey === 'sixteenth') {
-            const ul2 = document.createElement('span');
-            ul2.className = 'jp-ul jp-ul2';
-            note.appendChild(ul2);
+    head.appendChild(stack);
+    if (durKey === 'dotted' && !JIANPU_COLOR_MODE) {
+        const durDot = document.createElement('span');
+        durDot.className = 'jp-dur-dot';
+        durDot.textContent = '·';
+        head.appendChild(durDot);
+    }
+    note.appendChild(head);
+
+    if (!JIANPU_COLOR_MODE) {
+        if (durKey === 'eighth' || durKey === 'sixteenth') {
+            const ul = document.createElement('span');
+            ul.className = 'jp-ul';
+            note.appendChild(ul);
+            if (durKey === 'sixteenth') {
+                const ul2 = document.createElement('span');
+                ul2.className = 'jp-ul jp-ul2';
+                note.appendChild(ul2);
+            }
+        } else {
+            if (durKey === 'half') note.classList.add('dur-half-line');
+            if (durKey === 'whole') note.classList.add('dur-whole-line');
+            if (durKey === 'dotted') note.classList.add('dur-dotted-mark');
         }
     }
-  if (durKey === 'half') note.classList.add('dur-half-line');
-    if (durKey === 'whole') note.classList.add('dur-whole-line');
-    if (durKey === 'dotted') note.classList.add('dur-dotted-mark');
     return note;
 }
 
@@ -218,20 +363,16 @@ function scanLaneLayout(notes, pxPerMs) {
     let maxMeasNotes = 0;
     let maxHRows = 1;
     const ppm = pxPerMs || 0.05;
-    const measW = MEASURE_MS * ppm;
 
     for (const [mi, raw] of byMeas.entries()) {
         const list = raw.slice().sort((a, b) => a.ms - b.ms);
         maxMeasNotes = Math.max(maxMeasNotes, list.length);
         const dense = list.length >= DENSE_MEASURE_N;
-        for (const sz of batchSizesInList(list)) maxChord = Math.max(maxChord, sz);
-        const meta = listToBatches(list).map((b) => ({
-            idealLeft: (b.ms - mi * MEASURE_MS) * ppm,
-            minW: eventMinWidth(dense, b.batch.length),
-            chordSize: b.batch.length,
-        }));
-        const { rowCount } = layoutMeasureEvents(meta, measW, MAX_COLLISION_ROWS, dense);
-        maxHRows = Math.max(maxHRows, rowCount);
+        const grid = computeMeasureGrid(ppm, dense);
+        for (const cell of groupGridCells(listToBatches(list), mi, grid)) {
+            maxChord = Math.max(maxChord, cell.notes.length);
+        }
+        maxHRows = 1;
     }
 
     const verticalNeed = Math.max(1, Math.min(8, Math.max(maxChord, maxHRows)));
@@ -276,62 +417,26 @@ function appendMeasures(rail, index, routeForChannel, layout, miFrom, miTo, page
         const w = MEASURE_MS * rail._pxPerMs;
         meas.style.left = `${left}px`;
         meas.style.width = `${w}px`;
-
         const list = (byMeas.get(mi) || []).slice().sort((a, b) => a.ms - b.ms);
         const dense = list.length >= DENSE_MEASURE_N;
         if (dense) meas.classList.add('jp-measure-dense');
 
-        const pending = [];
-        for (const { batch, durKey, ms } of listToBatches(list)) {
+        const grid = computeMeasureGrid(ppm, dense);
+        meas.style.setProperty('--jp-slot-px', `${grid.slotPx}px`);
+
+        for (const cell of groupGridCells(listToBatches(list), mi, grid)) {
+            const slotEl = document.createElement('span');
+            slotEl.className = 'jp-grid-cell';
+            slotEl.dataset.ms = String(cell.ms);
+            slotEl.dataset.slot = String(cell.slot);
+            slotEl.style.left = `${cell.slot * grid.slotPx}px`;
+            slotEl.style.width = `${grid.slotPx}px`;
             const ev = document.createElement('span');
-            ev.className = 'jp-event';
-            ev.dataset.ms = String(ms);
-            if (batch.length >= 2) ev.classList.add(`jp-event-stack-${Math.min(8, batch.length)}`);
-            if (batch.length >= DENSE_CHORD_N) ev.classList.add('jp-event-dense');
-
-            if (batch.length === 1) {
-                const e = batch[0];
-                const route = routeForChannel(e.ch | 0, e.drum);
-                const drum = !!(route.isDrum || e.drum);
-                if (drum) {
-                    const txt = DRUM_NOTES[e.a | 0] || String(e.a | 0);
-                    ev.appendChild(buildNoteEl(null, durKey, { drum: true, drumText: txt }));
-                } else {
-                    const midi = (e.a | 0) + (route.transpose || 0);
-                    ev.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
-                }
-            } else {
-                const chord = document.createElement('span');
-                chord.className = 'jp-chord';
-                if (batch.length >= DENSE_CHORD_N) chord.classList.add('jp-chord-dense');
-                for (const e of batch.slice().sort((a, b) => (b.a | 0) - (a.a | 0))) {
-                    const route = routeForChannel(e.ch | 0, e.drum);
-                    const midi = (e.a | 0) + (route.transpose || 0);
-                    chord.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
-                }
-                ev.appendChild(chord);
-            }
-
-            pending.push({
-                ev,
-                idealLeft: (ms - mi * MEASURE_MS) * ppm,
-                minW: eventMinWidth(dense, batch.length),
-            });
-        }
-
-        const contentW = Math.max(12, w - MEASURE_GUTTER);
-        const { placements } = layoutMeasureEvents(pending, contentW, MAX_COLLISION_ROWS, dense);
-        const rowStep = Math.max(
-            13,
-            Math.floor(((layout?.railHeight || LANE_BASE_H) - 8) / MAX_COLLISION_ROWS),
-        );
-
-        for (const p of placements) {
-            const { ev, left, row, _shifted } = p;
-            if (_shifted) ev.classList.add('jp-event-shifted');
-            ev.style.left = `${left}px`;
-            ev.style.bottom = `${4 + row * rowStep}px`;
-            meas.appendChild(ev);
+            ev.className = 'jp-event jp-event-grid';
+            const durKey = pickDurKeyForBatches(cell.batches);
+            appendNotesToEvent(ev, cell.notes, durKey, tonic, routeForChannel, dense);
+            slotEl.appendChild(ev);
+            meas.appendChild(slotEl);
         }
         rail.appendChild(meas);
     }
@@ -351,6 +456,7 @@ function fillLaneRailPage(rail, notes, routeForChannel, layout, miStart, miEnd) 
 export class LiveJianpuPanel {
     constructor(root) {
         this.root = root;
+        if (JIANPU_COLOR_MODE && root) root.classList.add('jp-color-mode');
         this.streamWrap = root?.querySelector('.live-jianpu-stream-wrap');
         this.scrollEl = root?.querySelector('.jp-timeline-scroll');
         this.innerEl = root?.querySelector('.jp-timeline-inner');
@@ -518,6 +624,7 @@ export class LiveJianpuPanel {
         const miEnd = Math.min(this._nMeas, miStart + this._measuresPerView);
         const pageMeas = Math.max(1, miEnd - miStart);
         this._syncPxPerMsForPage(pageMeas);
+        this._pageGrid = computeMeasureGrid(this.pxPerMs, false);
         if (this.innerEl) this.innerEl.style.width = '100%';
 
         this._rebuildTrackSlicesIfNeeded();
@@ -546,7 +653,6 @@ export class LiveJianpuPanel {
             if (layout.maxMeasNotes >= DENSE_MEASURE_N) lane.classList.add('jp-lane-busy');
             lane.style.minHeight = `${layout.railHeight}px`;
             lane.dataset.trackId = t.id;
-            lane.title = '点本行：静音（变灰）/ 再点恢复';
             if (this.mutedTracks.has(t.id)) lane.classList.add('muted');
 
             const label = document.createElement('button');
@@ -554,12 +660,12 @@ export class LiveJianpuPanel {
             label.className = 'jp-lane-label';
             label.style.minHeight = `${layout.railHeight}px`;
             label.textContent = t.name;
+            label.title = '点轨名：禁用该轨播放 / 再点恢复';
             label.addEventListener('click', (ev) => {
+                ev.preventDefault();
                 ev.stopPropagation();
                 this.toggleTrackMute(t.id);
             });
-            lane.addEventListener('click', () => this.toggleTrackMute(t.id));
-            lane.style.cursor = 'pointer';
 
             const rail = document.createElement('div');
             rail.className = 'jp-lane-rail';
@@ -572,6 +678,8 @@ export class LiveJianpuPanel {
             this.laneEls.set(t.id, lane);
         }
 
+        this._pruneMutedTracks();
+        this._syncMuteUi();
         this._updatePagerUi();
         this._playheadPx = -1;
         this.setPlayheadMs(this._lastPlayheadMs, { autoPage: false });
@@ -645,16 +753,43 @@ export class LiveJianpuPanel {
         this.syncVisible();
     }
 
+    hasMutedTracks() {
+        return this.mutedTracks.size > 0;
+    }
+
     isTrackMuted(trackId) {
         return !!(trackId && this.mutedTracks.has(trackId));
     }
 
+    _pruneMutedTracks() {
+        const playable = this._scoreCtx?.playable;
+        if (!playable?.length) return;
+        const valid = new Set(playable.map((t) => t.id));
+        for (const id of this.mutedTracks) {
+            if (!valid.has(id)) this.mutedTracks.delete(id);
+        }
+    }
+
+    _syncMuteUi() {
+        for (const [id, lane] of this.laneEls) {
+            lane.classList.toggle('muted', this.mutedTracks.has(id));
+        }
+    }
+
     toggleTrackMute(trackId) {
         if (!trackId) return;
+        const now = performance.now();
+        if (
+            this._muteToggleGuard
+            && this._muteToggleGuard.id === trackId
+            && now - this._muteToggleGuard.t < 360
+        ) {
+            return;
+        }
+        this._muteToggleGuard = { id: trackId, t: now };
         if (this.mutedTracks.has(trackId)) this.mutedTracks.delete(trackId);
         else this.mutedTracks.add(trackId);
-        const lane = this.laneEls.get(trackId);
-        if (lane) lane.classList.toggle('muted', this.mutedTracks.has(trackId));
+        this._syncMuteUi();
     }
 
     loadMultiTrackTimeline(allEvents, trackMeta, durationMs, routeForChannel) {
@@ -737,7 +872,14 @@ export class LiveJianpuPanel {
             return;
         }
         this.playheadEl.style.opacity = '1';
-        const x = Math.round(LANE_LABEL_W + (this._lastPlayheadMs - pageStartMs) * this.pxPerMs);
+        const grid = this._pageGrid || computeMeasureGrid(this.pxPerMs, false);
+        const snapMs = snapMsToGrid(this._lastPlayheadMs, grid.gridMs);
+        const rel = snapMs - pageStartMs;
+        const miOff = Math.floor(rel / MEASURE_MS);
+        const relInMeas = rel - miOff * MEASURE_MS;
+        const slot = Math.round(relInMeas / grid.gridMs);
+        const slotClamped = Math.max(0, Math.min(grid.slotsPerMeasure - 1, slot));
+        const x = Math.round(LANE_LABEL_W + miOff * grid.measW + slotClamped * grid.slotPx);
         if (x === this._playheadPx) return;
         this._playheadPx = x;
         this.playheadEl.style.transform = `translate3d(${x}px,0,0)`;

@@ -83,7 +83,7 @@ let MAX_CHANNELS = 32;
 /** @type {LiveJianpuPanel | null} */
 let liveJianpu = null;
 function isPlaybackMutedForEvent(e) {
-    if (!liveJianpu) return false;
+    if (!liveJianpu || !liveJianpu.hasMutedTracks()) return false;
     const id = practiceIdForEvent(e, getPerformanceEvents());
     return liveJianpu.isTrackMuted(id);
 }
@@ -1803,15 +1803,19 @@ function bindPerformance() {
         }
         if (!hasPerformance()) return;
         refreshJianpuScore();
-        log('播放：横屏可看多轨简谱时间轴；点轨名可静音', 'info');
+        log('播放：横屏可看多轨简谱；点左侧轨名可禁用该轨', 'info');
         showTab('play');
         liveJianpu?.resetPlaybackCursor();
-        playPerformance(performRecordedEvent, () => {
-            applyAllRoutes();
-            liveJianpu?.resetPlaybackCursor();
-            log('播放结束', 'info');
-            updateRecUi();
-        });
+        playPerformance(
+            performRecordedEvent,
+            () => {
+                applyAllRoutes();
+                liveJianpu?.resetPlaybackCursor();
+                log('播放结束', 'info');
+                updateRecUi();
+            },
+            { noteAudible: (e) => !isPlaybackMutedForEvent(e) },
+        );
         updateRecUi();
     });
     btnExport.addEventListener('click', () => {

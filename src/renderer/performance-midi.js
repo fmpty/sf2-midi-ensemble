@@ -684,7 +684,13 @@ export function stopPlayback(noteOff) {
     return was;
 }
 
-export function playPerformance(sink, onDone) {
+/**
+ * @param {(e: object) => void} sink
+ * @param {() => void} [onDone]
+ * @param {{ noteAudible?: (e: object) => boolean }} [opts]
+ */
+export function playPerformance(sink, onDone, opts = {}) {
+    const noteAudible = typeof opts.noteAudible === 'function' ? opts.noteAudible : () => true;
     if (playing) stopPlayback();
     const list = sortedEvents();
     if (!list.length) {
@@ -740,7 +746,9 @@ export function playPerformance(sink, onDone) {
                 banks.set(e.ch, bank);
             }
             if (e.type === 0x90 && e.b > 0) {
-                playNotes.push({ ch: e.ch, note: e.a, trk: e.trk, drum: e.drum });
+                if (noteAudible(e)) {
+                    playNotes.push({ ch: e.ch, note: e.a, trk: e.trk, drum: e.drum });
+                }
             } else if (e.type === 0x80 || (e.type === 0x90 && e.b === 0)) {
                 playNotes = playNotes.filter((n) => n.ch !== e.ch || n.note !== e.a);
             }
