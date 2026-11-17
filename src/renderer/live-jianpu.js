@@ -22,10 +22,12 @@ const DUR_RANK = { sixteenth: 1, eighth: 2, quarter: 3, dotted: 4, half: 5, whol
 const SLOT_PAD_PX = JIANPU_COLOR_MODE ? 14 : 4;
 const SLOT_CELL_PAD_PX = 2;
 const CHORD_MS = 48;
-/** 单音 + 高低音点的基准行高（px） */
-const LANE_BASE_H = 46;
+/** 单音基准行高（px）：彩色无八度点，比传统简谱更矮 */
+const LANE_BASE_H = JIANPU_COLOR_MODE ? 36 : 46;
 /** 和弦每多叠一个音增加的高度 */
-const LANE_STACK_STEP = 18;
+const LANE_STACK_STEP = JIANPU_COLOR_MODE ? 14 : 18;
+/** 顶杠升半音在字块上方预留（px） */
+const LANE_ACC_HEADROOM = JIANPU_COLOR_MODE ? 3 : 0;
 const DENSE_CHORD_N = 3;
 const DENSE_MEASURE_N = 14;
 /** 小节内相邻事件最小水平间距（px） */
@@ -351,8 +353,24 @@ function batchSizesInList(list) {
     return sizes;
 }
 
+function notesInMeasureRange(notes, miFrom, miTo) {
+    const t0 = miFrom * MEASURE_MS;
+    const t1 = miTo * MEASURE_MS;
+    return (notes || []).filter((e) => {
+        const ms = e.ms | 0;
+        return ms >= t0 && ms < t1;
+    });
+}
+
 /** 和弦叠音 + 小节内防叠行数 → 行高 */
 function scanLaneLayout(notes, pxPerMs) {
+    if (!notes?.length) {
+        return {
+            maxStack: 1,
+            maxMeasNotes: 0,
+            railHeight: LANE_BASE_H + LANE_ACC_HEADROOM,
+        };
+    }
     const byMeas = new Map();
     for (const e of notes) {
         const mi = Math.floor(e.ms / MEASURE_MS);
@@ -376,7 +394,7 @@ function scanLaneLayout(notes, pxPerMs) {
     }
 
     const verticalNeed = Math.max(1, Math.min(8, Math.max(maxChord, maxHRows)));
-    const railHeight = LANE_BASE_H + (verticalNeed - 1) * LANE_STACK_STEP;
+    const railHeight = LANE_BASE_H + LANE_ACC_HEADROOM + (verticalNeed - 1) * LANE_STACK_STEP;
     return {
         maxStack: verticalNeed,
         maxMeasNotes,
@@ -645,7 +663,8 @@ export class LiveJianpuPanel {
         for (const t of tracks) {
             const notes = collectTrackNotes(ctx.allEvents, t.id);
             if (!notes.length) continue;
-            const layout = scanLaneLayout(notes, this.pxPerMs);
+            const pageNotes = notesInMeasureRange(notes, miStart, miEnd);
+            const layout = scanLaneLayout(pageNotes, this.pxPerMs);
 
             const lane = document.createElement('div');
             lane.className = 'jp-lane';
@@ -659,8 +678,15 @@ export class LiveJianpuPanel {
             label.type = 'button';
             label.className = 'jp-lane-label';
             label.style.minHeight = `${layout.railHeight}px`;
-            label.textContent = t.name;
-            label.title = '点轨名：禁用该轨播放 / 再点恢复';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'jp-lane-name';
+            nameEl.textContent = t.name;
+            const metaEl = document.createElement('span');
+            metaEl.className = 'jp-lane-meta';
+            const trackNoteCount = Math.max(0, t.noteOns ?? notes.length);
+            metaEl.textContent = `音符 ${trackNoteCount}`;
+            label.append(nameEl, metaEl);
+            label.title = `${t.name} · 音符 ${trackNoteCount} 条（点按禁用播放）`;
             label.addEventListener('click', (ev) => {
                 ev.preventDefault();
                 ev.stopPropagation();
