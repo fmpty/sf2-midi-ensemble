@@ -417,7 +417,7 @@ function scanLaneLayout(notes, pxPerMs) {
     };
 }
 
-function collectTrackNotes(allEvents, trackId) {
+function buildTrackNotesList(allEvents, trackId) {
     let notes = buildPracticeNoteList(allEvents, new Set([trackId]));
     if (!notes.length) {
         notes = (allEvents || [])
@@ -428,16 +428,25 @@ function collectTrackNotes(allEvents, trackId) {
     return notes;
 }
 
-function buildMeasureIndex(notes) {
+function notesForTrack(ctx, trackId) {
+    const cache = ctx?.notesByTrack;
+    if (cache?.has(trackId)) return cache.get(trackId);
+    return buildTrackNotesList(ctx?.allEvents, trackId);
+}
+
+function trackTonicFromNotes(notes) {
+    const mel = (notes || []).filter((e) => !e.drum && (e.ch | 0) !== 9).map((e) => e.a | 0);
+    return mel.length ? guessKey(mel) : 0;
+}
+
+function buildMeasureIndexForRange(pageNotes, tonic) {
     const byMeas = new Map();
-    for (const e of notes) {
+    for (const e of pageNotes || []) {
         const mi = Math.floor(e.ms / MEASURE_MS);
         if (!byMeas.has(mi)) byMeas.set(mi, []);
         byMeas.get(mi).push(e);
     }
-    const mel = notes.filter((e) => !e.drum && (e.ch | 0) !== 9).map((e) => e.a | 0);
-    const tonic = mel.length ? guessKey(mel) : 0;
-    return { byMeas, tonic };
+    return { byMeas, tonic: tonic | 0 };
 }
 
 function appendMeasures(rail, index, routeForChannel, layout, miFrom, miTo, pageMiStart) {
@@ -475,14 +484,14 @@ function appendMeasures(rail, index, routeForChannel, layout, miFrom, miTo, page
     }
 }
 
-function fillLaneRailPage(rail, notes, routeForChannel, layout, miStart, miEnd) {
+function fillLaneRailPage(rail, pageNotes, routeForChannel, layout, miStart, miEnd, tonic) {
     rail.style.width = '100%';
     rail.style.minWidth = '0';
     if (layout?.railHeight) {
         rail.style.height = `${layout.railHeight}px`;
         rail.style.minHeight = `${layout.railHeight}px`;
     }
-    const index = buildMeasureIndex(notes);
+    const index = buildMeasureIndexForRange(pageNotes, tonic);
     appendMeasures(rail, index, routeForChannel, layout, miStart, miEnd, miStart);
 }
 
@@ -521,6 +530,7 @@ export class LiveJianpuPanel {
         this._lastAvailH = -1;
         this._trackSliceKey = '';
         this._sliceRefitDepth = 0;
+        this._notesPrepGen = 0;
         this._bindPager();
     }
 
@@ -593,7 +603,7 @@ export class LiveJianpuPanel {
     }
 
     _laneHeightForTrack(trackMeta, ctx, miStart, miEnd) {
-        const notes = collectTrackNotes(ctx.allEvents, trackMeta.id);
+        const notes = notesForTrack(ctx, trackMeta.id);
         const minH = LANE_BASE_H + LANE_ACC_HEADROOM;
         const labelH = this._estimateLaneLabelHeightPx(trackMeta.name);
         if (!notes.length) return Math.max(minH, labelH);
@@ -717,10 +727,11 @@ export class LiveJianpuPanel {
         const tracks = ctx.playable.slice(trkSlice.start, trkSlice.start + trkSlice.count);
 
         for (const t of tracks) {
-            const notes = collectTrackNotes(ctx.allEvents, t.id);
+            const notes = notesForTrack(ctx, t.id);
             if (!notes.length) continue;
             const pageNotes = notesInMeasureRange(notes, miStart, miEnd);
             const layout = scanLaneLayout(pageNotes, this.pxPerMs);
+            const tonic = ctx.tonicByTrack?.get(t.id) ?? trackTonicFromNotes(notes);
 
             const lane = document.createElement('div');
             lane.className = 'jp-lane';
@@ -752,7 +763,7 @@ export class LiveJianpuPanel {
             const rail = document.createElement('div');
             rail.className = 'jp-lane-rail';
             rail._pxPerMs = this.pxPerMs;
-            fillLaneRailPage(rail, notes, ctx.routeForChannel, layout, miStart, miEnd);
+            fillLaneRailPage(rail, pageNotes, ctx.routeForChannel, layout, miStart, miEnd, tonic);
 
             lane.appendChild(label);
             lane.appendChild(rail);
@@ -843,6 +854,7 @@ export class LiveJianpuPanel {
 
     clearScore() {
         this._loadGen += 1;
+        this._notesPrepGen = 0;
         this._scoreCtx = null;
         this._trackPage = 0;
         this._timePage = 0;
@@ -921,11 +933,6 @@ export class LiveJianpuPanel {
         this._lastAvailH = -1;
 
         const playable = (trackMeta || []).filter((t) => t.noteOns > 0);
-        let totalNotes = 0;
-        for (const t of playable) {
-            const n = collectTrackNotes(allEvents, t.id);
-            if (n.length) totalNotes += n.length;
-        }
         const laneCount = playable.length;
 
         if (gen !== this._loadGen) return 0;
@@ -942,16 +949,42 @@ export class LiveJianpuPanel {
             dur,
             routeForChannel,
             live: false,
+            notesByTrack: new Map(),
+            tonicByTrack: new Map(),
+            notesReady: false,
         };
         this.hasScore = laneCount > 0;
         this.setPracticeTitle(laneCount ? `简谱 ${laneCount} 轨` : '简谱');
         this.syncVisible();
-        requestAnimationFrame(() => {
-            if (gen !== this._loadGen) return;
+        this._notesPrepGen = gen;
+        this._scheduleStaticScoreNotes(gen);
+        return 0;
+    }
+
+    /** 导入静态曲谱：MIDI 全量在内存，音符列表分帧预处理，绘制始终只画当前时间页 */
+    _scheduleStaticScoreNotes(gen) {
+        const ctx = this._scoreCtx;
+        if (!ctx || ctx.gen !== gen || ctx.live) return;
+        const playable = ctx.playable || [];
+        let idx = 0;
+        const step = () => {
+            if (gen !== this._loadGen || gen !== this._notesPrepGen || !this._scoreCtx) return;
+            const t0 = performance.now();
+            while (idx < playable.length && performance.now() - t0 < 10) {
+                const t = playable[idx++];
+                const notes = buildTrackNotesList(ctx.allEvents, t.id);
+                ctx.notesByTrack.set(t.id, notes);
+                ctx.tonicByTrack.set(t.id, trackTonicFromNotes(notes));
+            }
             this.renderCurrentPage();
-            this.setPlayheadMs(0, { autoPage: false });
-        });
-        return totalNotes;
+            if (idx < playable.length) {
+                requestAnimationFrame(step);
+                return;
+            }
+            ctx.notesReady = true;
+            this.setPlayheadMs(this._lastPlayheadMs, { autoPage: false });
+        };
+        requestAnimationFrame(step);
     }
 
     /**
@@ -990,6 +1023,9 @@ export class LiveJianpuPanel {
                 dur,
                 routeForChannel,
                 live: true,
+                notesByTrack: null,
+                tonicByTrack: null,
+                notesReady: true,
             };
             this.hasScore = true;
             this.setPracticeTitle(playable.length ? `简谱 ${playable.length} 轨` : '简谱 · 录制');

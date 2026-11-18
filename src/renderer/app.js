@@ -1867,9 +1867,14 @@ function bindPerformance() {
             try {
                 if (isCapturing()) stopRecording();
                 if (isPlaying()) abortPerformancePlayback();
+                if (jianpuLiveRefreshTimer) {
+                    clearTimeout(jianpuLiveRefreshTimer);
+                    jianpuLiveRefreshTimer = 0;
+                }
+                liveJianpu?.resetPlaybackCursor({ skipRender: true });
                 loadPerformance(parseMidi(await file.arrayBuffer()));
                 refreshJianpuScore();
-                log(`已导入 ${file.name}`, 'ok');
+                log(`已导入 ${file.name}（已替换当前演奏数据）`, 'ok');
             } catch (err) {
                 log(`导入失败：${err.message}`, 'error');
             }

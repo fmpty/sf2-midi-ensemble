@@ -160,6 +160,7 @@ export function captureRouteProgram(route) {
 }
 
 export function startRecording(routes) {
+    stopPlayback();
     events = [];
     importedSmfMultiTrack = false;
     held.clear();
@@ -701,6 +702,11 @@ export function parseMidi(buffer) {
 
 export function loadPerformance(list) {
     stopPlayback();
+    if (capturing) {
+        capturing = false;
+        held.clear();
+        lastProgram.clear();
+    }
     const cleaned = dedupeCoincidentNoteOns(list || []);
     events = cleaned.map((e, i) => ({ ...e, ord: i }));
     const trks = new Set(events.map((e) => e.trk).filter((t) => t != null));
