@@ -32,6 +32,7 @@ import {
     downloadMidiFile,
     midiFileBase64,
     toMidiBytes,
+    sanitizeMidiFilename,
     captureRouteProgram,
     recordingElapsedMs,
     playbackElapsedMs,
@@ -101,21 +102,39 @@ function renderPracticeTrackPicker() {
     }
 }
 
-function refreshJianpuScore() {
+const JIANPU_TIMELINE_MIN_MS = 2000;
+let jianpuLiveRefreshTimer = 0;
+
+function refreshJianpuScore({ live = false } = {}) {
     if (!liveJianpu) return;
     renderPracticeTrackPicker();
-    if (!hasPerformance()) {
+    const capturing = isCapturing();
+    if (!hasPerformance() && !capturing) {
         liveJianpu.clearScore();
         return;
     }
     const events = getPerformanceEvents();
     const tracks = summarizePerformanceTracks(events).filter((t) => t.noteOns > 0);
-    liveJianpu.loadMultiTrackTimeline(
-        events,
-        tracks,
+    const routeFn = (ch, drum) => routeForMidiChannel(ch, drum);
+    const dur = Math.max(
+        JIANPU_TIMELINE_MIN_MS,
         performanceDurationMs(),
-        (ch, drum) => routeForMidiChannel(ch, drum),
+        capturing ? recordingElapsedMs() : 0,
     );
+    if (capturing && live) {
+        liveJianpu.updateLiveTimeline(events, tracks, dur, routeFn, recordingElapsedMs());
+        return;
+    }
+    liveJianpu.loadMultiTrackTimeline(events, tracks, dur, routeFn);
+}
+
+function scheduleLiveJianpuRefresh() {
+    if (!isCapturing() || !liveJianpu) return;
+    if (jianpuLiveRefreshTimer) return;
+    jianpuLiveRefreshTimer = window.setTimeout(() => {
+        jianpuLiveRefreshTimer = 0;
+        refreshJianpuScore({ live: true });
+    }, 400);
 }
 
 /** MIDI 回放：按通道匹配路由（无路由时用通道缺省，9 为鼓） */
@@ -1719,8 +1738,12 @@ function updateRecUi() {
     btnPlay.disabled = recording || !hasPerformance();
     btnPlay.textContent = playing ? '停止' : '播放';
     btnExport.disabled = recording || playing || !hasPerformance();
-    if (recording) status.textContent = `录制中 ${clockText(recordingElapsedMs())}`;
-    else if (playing) {
+    if (recording) {
+        const elapsed = recordingElapsedMs();
+        status.textContent = `录制中 ${clockText(elapsed)}`;
+        liveJianpu?.setPlayheadMs(elapsed);
+        scheduleLiveJianpuRefresh();
+    } else if (playing) {
         const elapsed = playbackElapsedMs();
         status.textContent = `播放中 ${clockText(elapsed)} / ${clockText(performanceDurationMs())}`;
         liveJianpu?.setPlayheadMs(elapsed);
@@ -1732,25 +1755,30 @@ function updateRecUi() {
         clearInterval(recUiTimer);
         recUiTimer = 0;
     }
+    if (!recording && jianpuLiveRefreshTimer) {
+        clearTimeout(jianpuLiveRefreshTimer);
+        jianpuLiveRefreshTimer = 0;
+    }
 }
 
 async function savePerformanceFile(filename) {
+    const safeName = sanitizeMidiFilename(filename);
     try {
         if (isElectron() && window.api && typeof window.api.saveMidiFile === 'function') {
-            const filePath = await window.api.saveMidiFile(filename, toMidiBytes());
+            const filePath = await window.api.saveMidiFile(safeName, toMidiBytes());
             log(`已保存到 ${filePath}`, 'ok');
             return;
         }
         const synth = nativeSynthPlugin();
         if (synth && typeof synth.saveMidi === 'function') {
-            const res = await synth.saveMidi({ filename, data: midiFileBase64() });
+            const res = await synth.saveMidi({ filename: safeName, data: midiFileBase64() });
             if (res && res.path) {
                 log(`已保存到 ${res.path}`, 'ok');
                 return;
             }
         }
-        downloadMidiFile(filename);
-        log(`已交给系统下载。请到「下载」文件夹找 ${filename}`, 'ok');
+        downloadMidiFile(safeName);
+        log(`已交给系统下载。请到「下载」文件夹找 ${safeName}`, 'ok');
     } catch (err) {
         log(`导出失败：${err && err.message ? err.message : err}`, 'error');
     }
@@ -1776,6 +1804,10 @@ function bindPerformance() {
         }
         if (isCapturing()) {
             stopRecording();
+            if (jianpuLiveRefreshTimer) {
+                clearTimeout(jianpuLiveRefreshTimer);
+                jianpuLiveRefreshTimer = 0;
+            }
             refreshJianpuScore();
             log('演奏记录已停止', 'ok');
         } else {
@@ -1785,6 +1817,8 @@ function bindPerformance() {
                 return;
             }
             startRecording(state.order.map((k) => state.routes[k]).filter(Boolean));
+            liveJianpu?.resetPlaybackCursor();
+            refreshJianpuScore({ live: true });
             log('开始录制演奏（MIDI，不录音频）', 'info');
         }
         updateRecUi();

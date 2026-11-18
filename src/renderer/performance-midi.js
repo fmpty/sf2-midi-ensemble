@@ -87,10 +87,11 @@ export function installPerformanceCapture(engine) {
     };
     engine.sendMessage = (bytes, offset = 0) => {
         if (shouldCapture() && bytes && bytes.length) {
-            const status = bytes[0] | 0;
+            const off = offset | 0;
+            const status = bytes[off] | 0;
             if (status < 0xf0) {
                 const type = status & 0xf0;
-                const ch = (status & 0x0f) + (offset | 0);
+                const ch = status & 0x0f;
                 if (type === 0xb0 && bytes.length >= 3) {
                     push({ ms: nowMs(), live: true, ch, type, a: bytes[1] & 127, b: bytes[2] & 127 });
                 } else if (type === 0xe0 && bytes.length >= 3) {
@@ -445,31 +446,95 @@ function chunk(type, data) {
     return [...type, ...u32(data.length), ...data];
 }
 
+/** SMF 头：MThd + 6 字节（格式、轨数、分辨率）；与常见 DAW 导出一致 */
+function smfHeaderBytes(format, ntrks, division) {
+    return [
+        0x4d, 0x54, 0x68, 0x64,
+        0, 0, 0, 6,
+        (format >> 8) & 255,
+        format & 255,
+        (ntrks >> 8) & 255,
+        ntrks & 255,
+        (division >> 8) & 255,
+        division & 255,
+    ];
+}
+
+function metaTrackName(text) {
+    const nameBytes = [...new TextEncoder().encode(String(text || ''))];
+    return { tick: 0, bytes: [0xff, 0x03, nameBytes.length & 255, ...nameBytes] };
+}
+
+function channelTrackName(ch, drum) {
+    return metaTrackName(`ch-${ch | 0}${drum ? 'd' : ''}`);
+}
+
+function eventToChannelBytes(e, ch) {
+    const status = (e.type & 0xf0) | (ch & 15);
+    if (e.type === 0xc0 || e.type === 0xd0) {
+        return [status, e.a & 127];
+    }
+    return [status, e.a & 127, e.b & 127];
+}
+
+function recordingExportEvents() {
+    return sortedEvents().filter((e) => {
+        const t = e.type | 0;
+        return t >= 0x80 && t <= 0xe0;
+    });
+}
+
+/** 导出/保存用文件名：强制标准后缀 .mid */
+export function sanitizeMidiFilename(name, fallback = 'performance.mid') {
+    let base = String(name || fallback).trim();
+    if (!base) base = fallback;
+    base = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+    base = base.replace(/\.midi?$/i, '');
+    if (!base) base = 'performance';
+    return `${base}.mid`;
+}
+
+/** 标准 MIDI 文件（SMF）：单通道 Type 0，多通道 Type 1 + 独立速度轨 */
 export function toMidiBytes() {
-    const list = sortedEvents();
+    const list = recordingExportEvents();
     const byCh = new Map();
     for (const e of list) {
-        if (!byCh.has(e.ch)) byCh.set(e.ch, []);
-        byCh.get(e.ch).push(e);
+        const ch = e.ch | 0;
+        if (!byCh.has(ch)) byCh.set(ch, []);
+        byCh.get(ch).push(e);
     }
     const channels = [...byCh.keys()].sort((a, b) => a - b);
-    const tempo = trackBytes([{ tick: 0, bytes: [0xff, 0x51, 0x03, 0x07, 0xa1, 0x20] }]);
-    const tracks = [tempo];
-    for (const ch of channels) {
-        const drum = byCh.get(ch).some((e) => e.type === 0xc0 && e.drum);
-        const name = `ch-${ch}${drum ? 'd' : ''}`;
-        const nameBytes = [...new TextEncoder().encode(name)];
-        const items = [{ tick: 0, bytes: [0xff, 0x03, nameBytes.length, ...nameBytes] }];
-        for (const e of byCh.get(ch)) {
-            const status = (e.type & 0xf0) | (ch & 15);
-            const bytes = e.type === 0xc0 ? [status, e.a & 127] : [status, e.a & 127, e.b & 127];
-            items.push({ tick: msToTick(e.ms), bytes });
+    const tempoEv = [{ tick: 0, bytes: [0xff, 0x51, 0x03, 0x07, 0xa1, 0x20] }];
+    const trackBodies = [];
+
+    if (channels.length <= 1) {
+        const ch = channels.length ? channels[0] : 0;
+        const chList = (byCh.get(ch) || []).slice().sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
+        const drum = chList.some((e) => e.type === 0xc0 && e.drum);
+        const items = [...tempoEv, channelTrackName(ch, drum)];
+        for (const e of chList) {
+            items.push({ tick: msToTick(e.ms), bytes: eventToChannelBytes(e, ch) });
         }
-        tracks.push(trackBytes(items));
+        trackBodies.push(trackBytes(items));
+        const out = [...smfHeaderBytes(0, 1, PPQ)];
+        out.push(...chunk([0x4d, 0x54, 0x72, 0x6b], trackBodies[0]));
+        return new Uint8Array(out);
     }
-    const head = chunk([0x4d, 0x54, 0x68, 0x64], [...u16(1), ...u16(tracks.length), ...u16(PPQ)]);
-    const out = [...head];
-    for (const tr of tracks) out.push(...chunk([0x4d, 0x54, 0x72, 0x6b], tr));
+
+    trackBodies.push(trackBytes(tempoEv));
+    for (const ch of channels) {
+        const chList = byCh.get(ch).slice().sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
+        const drum = chList.some((e) => e.type === 0xc0 && e.drum);
+        const items = [channelTrackName(ch, drum)];
+        for (const e of chList) {
+            items.push({ tick: msToTick(e.ms), bytes: eventToChannelBytes(e, ch) });
+        }
+        trackBodies.push(trackBytes(items));
+    }
+    const out = [...smfHeaderBytes(1, trackBodies.length, PPQ)];
+    for (const body of trackBodies) {
+        out.push(...chunk([0x4d, 0x54, 0x72, 0x6b], body));
+    }
     return new Uint8Array(out);
 }
 
@@ -817,7 +882,7 @@ export function downloadMidiFile(filename) {
     const blob = new Blob([bytes], { type: 'audio/midi' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = filename;
+    a.download = sanitizeMidiFilename(filename);
     document.body.appendChild(a);
     a.click();
     a.remove();

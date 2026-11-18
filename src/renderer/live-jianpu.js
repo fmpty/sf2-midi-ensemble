@@ -939,6 +939,7 @@ export class LiveJianpuPanel {
             playable,
             dur,
             routeForChannel,
+            live: false,
         };
         this.hasScore = laneCount > 0;
         this.setPracticeTitle(laneCount ? `简谱 ${laneCount} 轨` : '简谱');
@@ -949,6 +950,75 @@ export class LiveJianpuPanel {
             this.setPlayheadMs(0, { autoPage: false });
         });
         return totalNotes;
+    }
+
+    /**
+     * 录制中增量刷新：扩展时间轴、重绘当前页，保留分页/静音；竖线由 setPlayheadMs 驱动。
+     */
+    updateLiveTimeline(allEvents, trackMeta, durationMs, routeForChannel, cursorMs = 0) {
+        if (!this.lanesHost || !this.innerEl) return 0;
+        const dur = Math.max(MEASURE_MS, durationMs | 0, this.durationMs || 0);
+        const viewW = this.scrollEl?.clientWidth || this.streamWrap?.clientWidth || 480;
+        const playable = (trackMeta || []).filter((t) => t.noteOns > 0);
+        const cursor = Math.max(0, cursorMs | 0);
+
+        if (!this._scoreCtx || this._scoreCtx.gen !== this._loadGen) {
+            const gen = ++this._loadGen;
+            this.mutedTracks.clear();
+            this.laneEls.clear();
+            this.lanesHost.innerHTML = '';
+            this._trackPage = 0;
+            this._timePage = 0;
+            this._lastPlayheadMs = 0;
+            this._trackSliceKey = '';
+            this._sliceRefitDepth = 0;
+            this.durationMs = dur;
+            this._measuresPerView = this._calcMeasuresPerView(viewW);
+            this._nMeas = Math.ceil(dur / MEASURE_MS);
+            this._timePageCount = Math.max(1, Math.ceil(this._nMeas / this._measuresPerView));
+            this._lastAvailH = -1;
+            this._scoreCtx = {
+                gen,
+                allEvents,
+                playable,
+                dur,
+                routeForChannel,
+                live: true,
+            };
+            this.hasScore = true;
+            this.setPracticeTitle(playable.length ? `简谱 ${playable.length} 轨` : '简谱 · 录制');
+            this.syncVisible();
+            requestAnimationFrame(() => {
+                if (gen !== this._loadGen) return;
+                this.renderCurrentPage();
+                this.setPlayheadMs(cursor, { autoPage: true });
+            });
+            return playable.length;
+        }
+
+        this.durationMs = dur;
+        this._nMeas = Math.ceil(dur / MEASURE_MS);
+        this._timePageCount = Math.max(1, Math.ceil(this._nMeas / this._measuresPerView));
+        if (this._timePage >= this._timePageCount) {
+            this._timePage = Math.max(0, this._timePageCount - 1);
+        }
+        this._scoreCtx = {
+            ...this._scoreCtx,
+            allEvents,
+            playable,
+            dur,
+            routeForChannel,
+            live: true,
+        };
+        this.hasScore = true;
+        if (playable.length) {
+            this.setPracticeTitle(`简谱 ${playable.length} 轨`);
+        }
+        this._trackSliceKey = '';
+        this._updatePagerUi();
+        this.renderCurrentPage();
+        this.setPlayheadMs(cursor, { autoPage: true });
+        return playable.length;
     }
 
     /**
@@ -968,6 +1038,7 @@ export class LiveJianpuPanel {
         ) {
             this._timePage = needTimePage;
             this.renderCurrentPage();
+            this.setPlayheadMs(this._lastPlayheadMs, { autoPage: false });
             return;
         }
 
