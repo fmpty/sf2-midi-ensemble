@@ -104,6 +104,11 @@ function renderPracticeTrackPicker() {
 
 const JIANPU_TIMELINE_MIN_MS = 2000;
 let jianpuLiveRefreshTimer = 0;
+let midiImportBusy = false;
+
+function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
 
 function refreshJianpuScore({ live = false } = {}) {
     if (!liveJianpu) return;
@@ -1864,6 +1869,11 @@ function bindPerformance() {
         input.addEventListener('change', async () => {
             const file = input.files && input.files[0];
             if (!file) return;
+            if (midiImportBusy) {
+                log('正在处理上一首 MIDI，请稍候', 'warn');
+                return;
+            }
+            midiImportBusy = true;
             try {
                 if (isCapturing()) stopRecording();
                 if (isPlaying()) abortPerformancePlayback();
@@ -1872,13 +1882,21 @@ function bindPerformance() {
                     jianpuLiveRefreshTimer = 0;
                 }
                 liveJianpu?.resetPlaybackCursor({ skipRender: true });
-                loadPerformance(parseMidi(await file.arrayBuffer()));
+                log(`正在读取 ${file.name}…`, 'info');
+                const buf = await file.arrayBuffer();
+                await nextFrame();
+                const parsed = parseMidi(buf);
+                loadPerformance(parsed);
+                log('正在打开简谱（按页加载）…', 'info');
+                await nextFrame();
                 refreshJianpuScore();
                 log(`已导入 ${file.name}（已替换当前演奏数据）`, 'ok');
             } catch (err) {
                 log(`导入失败：${err.message}`, 'error');
+            } finally {
+                midiImportBusy = false;
+                updateRecUi();
             }
-            updateRecUi();
         });
         input.click();
     });

@@ -323,6 +323,35 @@ export function buildPracticeNoteList(events, selectedIds) {
     return out;
 }
 
+/** 一次遍历：仅收集落在 [msFrom, msTo) 内、指定轨的 note-on（按时间页绘简谱） */
+export function buildPageTrackNotesMap(events, trackMetas, msFrom, msTo) {
+    const list = events || [];
+    const playable = trackMetas || [];
+    const want = new Set(playable.map((t) => t.id));
+    const maps = new Map();
+    for (const id of want) maps.set(id, []);
+    if (!list.length || !want.size || msTo <= msFrom) return maps;
+    const t0 = msFrom | 0;
+    const t1 = msTo | 0;
+    const mode = jianpuTrackGrouping(list);
+    for (const e of list) {
+        if (e.type !== 0x90 || e.b <= 0) continue;
+        const ms = e.ms | 0;
+        if (ms < t0 || ms >= t1) continue;
+        let id;
+        if (mode === 'smf' && e.trk != null) id = smfTrackId(e.trk);
+        else id = `ch-${e.ch | 0}`;
+        if (!want.has(id)) continue;
+        maps.get(id).push(e);
+    }
+    for (const id of want) {
+        const arr = maps.get(id);
+        if (!arr?.length) continue;
+        arr.sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
+    }
+    return maps;
+}
+
 export function filterJianpuNoteEvents(events, selectedIds) {
     return buildPracticeNoteList(events, selectedIds);
 }

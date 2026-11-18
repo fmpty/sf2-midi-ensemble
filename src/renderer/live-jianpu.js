@@ -2,7 +2,11 @@
  * 多轨简谱时间轴：参考 midi_jianpu_player.html 的小节+数字排版，横轴按小节对齐时间。
  */
 import { DRUM_NOTES } from './gm.js';
-import { buildPracticeNoteList, practiceIdForEvent } from './performance-midi.js';
+import {
+    buildPageTrackNotesMap,
+    buildPracticeNoteList,
+    practiceIdForEvent,
+} from './performance-midi.js';
 import { isMobile } from './platform.js';
 import {
     JIANPU_COLOR_MODE,
@@ -429,9 +433,26 @@ function buildTrackNotesList(allEvents, trackId) {
 }
 
 function notesForTrack(ctx, trackId) {
+    const page = ctx?.pageNotesMap;
+    if (page?.has(trackId)) return page.get(trackId) || [];
     const cache = ctx?.notesByTrack;
     if (cache?.has(trackId)) return cache.get(trackId);
     return buildTrackNotesList(ctx?.allEvents, trackId);
+}
+
+function ensurePageNotesForMeasures(ctx, miStart, miEnd) {
+    if (!ctx?.allEvents?.length || !ctx.playable?.length) return;
+    const key = `${miStart}|${miEnd}`;
+    if (ctx._pageNotesKey === key && ctx.pageNotesMap) return;
+    const msFrom = miStart * MEASURE_MS;
+    const msTo = miEnd * MEASURE_MS;
+    ctx._pageNotesKey = key;
+    ctx.pageNotesMap = buildPageTrackNotesMap(ctx.allEvents, ctx.playable, msFrom, msTo);
+    if (!ctx.tonicByTrack) ctx.tonicByTrack = new Map();
+    for (const t of ctx.playable) {
+        const notes = ctx.pageNotesMap.get(t.id);
+        if (notes?.length) ctx.tonicByTrack.set(t.id, trackTonicFromNotes(notes));
+    }
 }
 
 function trackTonicFromNotes(notes) {
@@ -703,6 +724,7 @@ export class LiveJianpuPanel {
 
         const miStart = this._timePage * this._measuresPerView;
         const miEnd = Math.min(this._nMeas, miStart + this._measuresPerView);
+        ensurePageNotesForMeasures(ctx, miStart, miEnd);
         const pageMeas = Math.max(1, miEnd - miStart);
         this._syncPxPerMsForPage(pageMeas);
         this._pageGrid = computeMeasureGrid(this.pxPerMs, false);
@@ -750,8 +772,8 @@ export class LiveJianpuPanel {
             nameEl.textContent = t.name;
             const metaEl = document.createElement('span');
             metaEl.className = 'jp-lane-meta';
-            const trackNoteCount = Math.max(0, t.noteOns ?? notes.length);
-            metaEl.textContent = `音符 ${trackNoteCount}`;
+            const trackNoteCount = Math.max(0, t.noteOns | 0);
+            metaEl.textContent = trackNoteCount ? `音符 ${trackNoteCount}` : '本页无音';
             label.append(nameEl, metaEl);
             label.title = `${t.name} · 音符 ${trackNoteCount} 条（点按禁用播放）`;
             label.addEventListener('click', (ev) => {
@@ -949,42 +971,21 @@ export class LiveJianpuPanel {
             dur,
             routeForChannel,
             live: false,
-            notesByTrack: new Map(),
-            tonicByTrack: new Map(),
-            notesReady: false,
+            notesByTrack: null,
+            tonicByTrack: null,
+            notesReady: true,
+            _pageNotesKey: '',
+            pageNotesMap: null,
         };
         this.hasScore = laneCount > 0;
         this.setPracticeTitle(laneCount ? `简谱 ${laneCount} 轨` : '简谱');
         this.syncVisible();
-        this._notesPrepGen = gen;
-        this._scheduleStaticScoreNotes(gen);
-        return 0;
-    }
-
-    /** 导入静态曲谱：MIDI 全量在内存，音符列表分帧预处理，绘制始终只画当前时间页 */
-    _scheduleStaticScoreNotes(gen) {
-        const ctx = this._scoreCtx;
-        if (!ctx || ctx.gen !== gen || ctx.live) return;
-        const playable = ctx.playable || [];
-        let idx = 0;
-        const step = () => {
-            if (gen !== this._loadGen || gen !== this._notesPrepGen || !this._scoreCtx) return;
-            const t0 = performance.now();
-            while (idx < playable.length && performance.now() - t0 < 10) {
-                const t = playable[idx++];
-                const notes = buildTrackNotesList(ctx.allEvents, t.id);
-                ctx.notesByTrack.set(t.id, notes);
-                ctx.tonicByTrack.set(t.id, trackTonicFromNotes(notes));
-            }
+        requestAnimationFrame(() => {
+            if (gen !== this._loadGen) return;
             this.renderCurrentPage();
-            if (idx < playable.length) {
-                requestAnimationFrame(step);
-                return;
-            }
-            ctx.notesReady = true;
-            this.setPlayheadMs(this._lastPlayheadMs, { autoPage: false });
-        };
-        requestAnimationFrame(step);
+            this.setPlayheadMs(0, { autoPage: false });
+        });
+        return 0;
     }
 
     /**
