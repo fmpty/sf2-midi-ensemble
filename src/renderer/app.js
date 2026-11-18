@@ -139,7 +139,7 @@ function scheduleLiveJianpuRefresh() {
     jianpuLiveRefreshTimer = window.setTimeout(() => {
         jianpuLiveRefreshTimer = 0;
         refreshJianpuScore({ live: true });
-    }, 400);
+    }, 180);
 }
 
 /** MIDI 回放：按通道匹配路由（无路由时用通道缺省，9 为鼓） */
@@ -1731,6 +1731,28 @@ function clockText(ms) {
 }
 
 let recUiTimer = 0;
+let playheadRaf = 0;
+
+function stopPlayheadRaf() {
+    if (!playheadRaf) return;
+    cancelAnimationFrame(playheadRaf);
+    playheadRaf = 0;
+}
+
+function runPlayheadRaf() {
+    stopPlayheadRaf();
+    const tick = () => {
+        if (!isCapturing() && !isPlaying()) {
+            playheadRaf = 0;
+            return;
+        }
+        const ms = isCapturing() ? recordingElapsedMs() : playbackElapsedMs();
+        liveJianpu?.setPlayheadMs(ms, { autoPage: true });
+        playheadRaf = requestAnimationFrame(tick);
+    };
+    playheadRaf = requestAnimationFrame(tick);
+}
+
 function updateRecUi() {
     const btnRec = document.getElementById('btn-rec');
     const btnPlay = document.getElementById('btn-rec-play');
@@ -1746,19 +1768,22 @@ function updateRecUi() {
     if (recording) {
         const elapsed = recordingElapsedMs();
         status.textContent = `录制中 ${clockText(elapsed)}`;
-        liveJianpu?.setPlayheadMs(elapsed);
         scheduleLiveJianpuRefresh();
+        if (!playheadRaf) runPlayheadRaf();
     } else if (playing) {
         const elapsed = playbackElapsedMs();
         status.textContent = `播放中 ${clockText(elapsed)} / ${clockText(performanceDurationMs())}`;
-        liveJianpu?.setPlayheadMs(elapsed);
+        if (!playheadRaf) runPlayheadRaf();
     }
     else if (hasPerformance()) status.textContent = `已记录 ${clockText(performanceDurationMs())}，可播放或导出 MIDI`;
     else status.textContent = '未录制';
     if ((recording || playing) && !recUiTimer) recUiTimer = setInterval(updateRecUi, 250);
-    else if (!recording && !playing && recUiTimer) {
-        clearInterval(recUiTimer);
-        recUiTimer = 0;
+    else if (!recording && !playing) {
+        stopPlayheadRaf();
+        if (recUiTimer) {
+            clearInterval(recUiTimer);
+            recUiTimer = 0;
+        }
     }
     if (!recording && jianpuLiveRefreshTimer) {
         clearTimeout(jianpuLiveRefreshTimer);

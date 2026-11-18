@@ -442,7 +442,8 @@ function notesForTrack(ctx, trackId) {
 
 function ensurePageNotesForMeasures(ctx, miStart, miEnd) {
     if (!ctx?.allEvents?.length || !ctx.playable?.length) return;
-    const key = `${miStart}|${miEnd}`;
+    const liveTail = ctx.live ? `|${ctx.allEvents.length}` : '';
+    const key = `${miStart}|${miEnd}${liveTail}`;
     if (ctx._pageNotesKey === key && ctx.pageNotesMap) return;
     const msFrom = miStart * MEASURE_MS;
     const msTo = miEnd * MEASURE_MS;
@@ -577,7 +578,10 @@ export class LiveJianpuPanel {
     }
 
     _syncPxPerMsForPage(pageMeas) {
-        const count = Math.max(1, pageMeas | 0);
+        const live = this._scoreCtx?.live === true;
+        const count = live
+            ? Math.max(1, this._measuresPerView | 0)
+            : Math.max(1, pageMeas | 0);
         const usable = this._viewRailWidthPx();
         this.pxPerMs = usable / count / MEASURE_MS;
     }
@@ -1027,6 +1031,8 @@ export class LiveJianpuPanel {
                 notesByTrack: null,
                 tonicByTrack: null,
                 notesReady: true,
+                _pageNotesKey: '',
+                pageNotesMap: null,
             };
             this.hasScore = true;
             this.setPracticeTitle(playable.length ? `简谱 ${playable.length} 轨` : '简谱 · 录制');
@@ -1041,9 +1047,18 @@ export class LiveJianpuPanel {
 
         this.durationMs = dur;
         this._nMeas = Math.ceil(dur / MEASURE_MS);
+        const needTimePage = Math.floor(cursor / MEASURE_MS / this._measuresPerView);
+        const prevPage = this._timePage;
         this._timePageCount = Math.max(1, Math.ceil(this._nMeas / this._measuresPerView));
         if (this._timePage >= this._timePageCount) {
             this._timePage = Math.max(0, this._timePageCount - 1);
+        }
+        if (
+            needTimePage !== prevPage
+            && needTimePage >= 0
+            && needTimePage < this._timePageCount
+        ) {
+            this._timePage = needTimePage;
         }
         this._scoreCtx = {
             ...this._scoreCtx,
@@ -1052,6 +1067,7 @@ export class LiveJianpuPanel {
             dur,
             routeForChannel,
             live: true,
+            _pageNotesKey: '',
         };
         this.hasScore = true;
         if (playable.length) {
@@ -1060,7 +1076,7 @@ export class LiveJianpuPanel {
         this._trackSliceKey = '';
         this._updatePagerUi();
         this.renderCurrentPage();
-        this.setPlayheadMs(cursor, { autoPage: true });
+        this.setPlayheadMs(cursor, { autoPage: false });
         return playable.length;
     }
 
@@ -1092,14 +1108,12 @@ export class LiveJianpuPanel {
             return;
         }
         this.playheadEl.style.opacity = '1';
-        const grid = this._pageGrid || computeMeasureGrid(this.pxPerMs, false);
-        const snapMs = snapMsToGrid(this._lastPlayheadMs, grid.gridMs);
-        const rel = snapMs - pageStartMs;
-        const miOff = Math.floor(rel / MEASURE_MS);
-        const relInMeas = rel - miOff * MEASURE_MS;
-        const slot = Math.round(relInMeas / grid.gridMs);
-        const slotClamped = Math.max(0, Math.min(grid.slotsPerMeasure - 1, slot));
-        const x = Math.round(LANE_LABEL_W + miOff * grid.measW + slotClamped * grid.slotPx);
+        const rel = this._lastPlayheadMs - pageStartMs;
+        const ppm = this.pxPerMs || 0.05;
+        const railW = this._viewRailWidthPx();
+        const x = Math.round(
+            LANE_LABEL_W + Math.max(0, Math.min(railW, rel * ppm)),
+        );
         if (x === this._playheadPx) return;
         this._playheadPx = x;
         this.playheadEl.style.transform = `translate3d(${x}px,0,0)`;

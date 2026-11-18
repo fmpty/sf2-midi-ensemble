@@ -366,7 +366,8 @@ html[data-orient="portrait"] #live-jianpu {
     pointer-events: none;
     z-index: 4;
     will-change: transform;
-    transform: translate3d(96px, 0, 0);
+    opacity: 0;
+    transform: translate3d(0, 0, 0);
 }
 .jp-lanes {
     flex: 1 1 auto;
