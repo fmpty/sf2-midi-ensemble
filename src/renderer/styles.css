@@ -679,8 +679,13 @@ html[data-orient="portrait"] #live-jianpu {
     margin-left: 1px;
 }
 
-/* ---------- 彩色简谱：八度=前景色；时值=底色；升/降=数字顶杠/底杠 ---------- */
+/* ---------- 彩色简谱：八度=前景色；时值=底色；升/降=背景斜分双色 ---------- */
 .live-jianpu.jp-color-mode {
+    --jp-pitch-pad-x: 0.22em;
+    --jp-pitch-pad-y: 0.08em;
+    --jp-acc-split: 25%;
+    --jp-acc-sharp-fill: rgba(251, 207, 232, 0.52);
+    --jp-acc-flat-fill: rgba(165, 243, 252, 0.52);
     --jp-oct-0: #f4f7fb;
     --jp-oct-p1: #ffb04a;
     --jp-oct-p2: #ff5c5c;
@@ -707,16 +712,31 @@ html[data-orient="portrait"] #live-jianpu {
     vertical-align: bottom;
     font-size: 1em;
     border-radius: 4px;
-    padding: 0.06em 0.22em 0.08em;
+    padding: var(--jp-pitch-pad-y) var(--jp-pitch-pad-x);
     box-sizing: border-box;
-    background: var(--jp-bg-quarter);
+    background: var(--jp-dur-fill, var(--jp-bg-quarter));
 }
-.live-jianpu.jp-color-mode .jp-color-note.jp-dur-quarter .jp-pitch-bg { background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-color-note.jp-dur-dotted .jp-pitch-bg { background: var(--jp-bg-dotted); }
-.live-jianpu.jp-color-mode .jp-color-note.jp-dur-eighth .jp-pitch-bg { background: var(--jp-bg-eighth); }
-.live-jianpu.jp-color-mode .jp-color-note.jp-dur-sixteenth .jp-pitch-bg { background: var(--jp-bg-sixteenth); }
-.live-jianpu.jp-color-mode .jp-color-note.jp-dur-half .jp-pitch-bg { background: var(--jp-bg-half); }
-.live-jianpu.jp-color-mode .jp-color-note.jp-dur-whole .jp-pitch-bg { background: var(--jp-bg-whole); }
+/* 升：分界线 /（to top left）；降：分界线 \（to top right） */
+.live-jianpu.jp-color-mode .jp-color-note.jp-acc-sharp .jp-pitch-bg {
+    background: linear-gradient(
+        to top left,
+        var(--jp-acc-sharp-fill) var(--jp-acc-split),
+        var(--jp-dur-fill, var(--jp-bg-quarter)) var(--jp-acc-split)
+    );
+}
+.live-jianpu.jp-color-mode .jp-color-note.jp-acc-flat .jp-pitch-bg {
+    background: linear-gradient(
+        to top right,
+        var(--jp-acc-flat-fill) var(--jp-acc-split),
+        var(--jp-dur-fill, var(--jp-bg-quarter)) var(--jp-acc-split)
+    );
+}
+.live-jianpu.jp-color-mode .jp-color-note.jp-dur-quarter { --jp-dur-fill: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-color-note.jp-dur-dotted { --jp-dur-fill: var(--jp-bg-dotted); }
+.live-jianpu.jp-color-mode .jp-color-note.jp-dur-eighth { --jp-dur-fill: var(--jp-bg-eighth); }
+.live-jianpu.jp-color-mode .jp-color-note.jp-dur-sixteenth { --jp-dur-fill: var(--jp-bg-sixteenth); }
+.live-jianpu.jp-color-mode .jp-color-note.jp-dur-half { --jp-dur-fill: var(--jp-bg-half); }
+.live-jianpu.jp-color-mode .jp-color-note.jp-dur-whole { --jp-dur-fill: var(--jp-bg-whole); }
 .live-jianpu.jp-color-mode .jp-color-note .jp-n {
     font-size: 1em;
     font-weight: 700;
@@ -725,18 +745,6 @@ html[data-orient="portrait"] #live-jianpu {
     text-align: center;
     color: inherit;
     background: transparent;
-}
-.live-jianpu.jp-color-mode .jp-color-note.jp-acc-sharp .jp-n {
-    text-decoration: overline solid;
-    text-decoration-thickness: 2px;
-    text-decoration-color: #f9a8d4;
-    text-underline-offset: 0.1em;
-}
-.live-jianpu.jp-color-mode .jp-color-note.jp-acc-flat .jp-n {
-    text-decoration: underline solid;
-    text-decoration-thickness: 2px;
-    text-decoration-color: #67e8f9;
-    text-underline-offset: 0.14em;
 }
 .live-jianpu.jp-color-mode .jp-color-note.jp-oct-0 .jp-pitch-bg { color: var(--jp-oct-0); }
 .live-jianpu.jp-color-mode .jp-color-note.jp-oct-p1 .jp-pitch-bg { color: var(--jp-oct-p1); }
@@ -851,18 +859,19 @@ html[data-orient="portrait"] #live-jianpu {
 .live-jianpu.jp-color-mode .jp-chip.jp-dur-whole { color: #431407; background: var(--jp-bg-whole); }
 .live-jianpu.jp-color-mode .jp-chip.jp-acc-sharp {
     color: #f8fafc;
-    background: var(--jp-bg-quarter);
-    text-decoration: overline solid;
-    text-decoration-thickness: 2px;
-    text-decoration-color: #f9a8d4;
+    background: linear-gradient(
+        to top left,
+        var(--jp-acc-sharp-fill) var(--jp-acc-split),
+        var(--jp-bg-quarter) var(--jp-acc-split)
+    );
 }
 .live-jianpu.jp-color-mode .jp-chip.jp-acc-flat {
     color: #f8fafc;
-    background: var(--jp-bg-quarter);
-    text-decoration: underline solid;
-    text-decoration-thickness: 2px;
-    text-decoration-color: #67e8f9;
-    text-underline-offset: 2px;
+    background: linear-gradient(
+        to top right,
+        var(--jp-acc-flat-fill) var(--jp-acc-split),
+        var(--jp-bg-quarter) var(--jp-acc-split)
+    );
 }
 
 .live-jianpu-pages.jp-lanes,

@@ -21,9 +21,6 @@ public class MidiBridgePlugin: CAPPlugin {
 
     public override func load() {
         super.load()
-        DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = true
-        }
         configureAudioSession()
         setupCoreMidi()
     }

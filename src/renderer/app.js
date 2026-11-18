@@ -10,7 +10,7 @@ import { VirtualKeyboard } from './keyboard.js';
 import {
     GM_PROGRAMS, drumKitChinese, noteName, noteNameOnKey, presetDisplayName, programLabel,
 } from './gm.js';
-import { getBuiltinSoundfont, openSoundfont, loadSoundfontPaths, storeGet, storeSet, getInfo, isMobile, isElectron, keepAwake, nativePianoBridge, nativeSynthPlugin } from './platform.js';
+import { getBuiltinSoundfont, openSoundfont, loadSoundfontPaths, storeGet, storeSet, getInfo, isMobile, isElectron, bindKeepAwakeLifecycle, nativePianoBridge, nativeSynthPlugin } from './platform.js';
 import { initLayout, tierFromWidth, scheduleSyncJianpuPianoMetrics } from './layout.js';
 import { LiveJianpuPanel } from './live-jianpu.js';
 import { installNoteLeakGuard } from './note-leak-guard.js';
@@ -2076,8 +2076,10 @@ async function main() {
             if (info.secureContext === false) log('当前非安全上下文（需 HTTPS 或 localhost），Web MIDI 不可用', 'warn');
             if (!info.webMidi) log('当前浏览器不支持 Web MIDI（如 iOS Safari），可使用电脑键盘/屏幕键盘演奏', 'warn');
         }
-        if (isMobile() || tierFromWidth(window.innerWidth) !== 'desktop') {
-            await keepAwake(true);
+        const nativeCap =
+            cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform();
+        if (nativeCap || isMobile() || tierFromWidth(window.innerWidth) !== 'desktop') {
+            bindKeepAwakeLifecycle(true);
         }
         if (isNativeMidiAvailable() && /HarmonyOS|OpenHarmony|ArkWeb/i.test(navigator.userAgent)) {
             log('鸿蒙设备：蓝牙手柄若显示灰色，请在系统蓝牙中确认已连接后点「刷新设备列表」；卓易通兼容层若仍无法演奏，可改用 Chrome 打开 Web 版（GitHub Pages）。', 'info');

@@ -38,12 +38,15 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        dispatchWebLifecycle("sf2-app-foreground");
         attachPianoJsBridge();
         tintWebViewBackground();
     }
 
     @Override
     public void onPause() {
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         dispatchWebLifecycle("sf2-app-background");
         super.onPause();
     }

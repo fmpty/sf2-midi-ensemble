@@ -557,6 +557,32 @@ function tickToMs(tick, map, division) {
     return ms;
 }
 
+const COINCIDENT_NOTE_MS = 4;
+
+/**
+ * 同一时刻、同通道（多轨时再比 trk）、同音高的重复 note-on（制谱叠轨脏数据）。
+ * 只删多余的 On，保留首个力度；不影响正常连打（前后有时间间隔）。
+ */
+export function dedupeCoincidentNoteOns(list, windowMs = COINCIDENT_NOTE_MS) {
+    if (!list?.length) return list;
+    const out = [];
+    for (const e of list) {
+        if (e.type === 0x90 && e.b > 0) {
+            const dup = out.some((p) => {
+                if (p.type !== 0x90 || p.b <= 0) return false;
+                if (Math.abs(p.ms - e.ms) > windowMs) return false;
+                if ((p.a | 0) !== (e.a | 0)) return false;
+                if ((p.ch | 0) !== (e.ch | 0)) return false;
+                if (e.trk != null && p.trk != null && (p.trk | 0) !== (e.trk | 0)) return false;
+                return true;
+            });
+            if (dup) continue;
+        }
+        out.push(e);
+    }
+    return out;
+}
+
 export function parseMidi(buffer) {
     const b = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     if (b.length < 14 || String.fromCharCode(b[0], b[1], b[2], b[3]) !== 'MThd') {
@@ -610,7 +636,8 @@ export function parseMidi(buffer) {
 
 export function loadPerformance(list) {
     stopPlayback();
-    events = (list || []).map((e, i) => ({ ...e, ord: i }));
+    const cleaned = dedupeCoincidentNoteOns(list || []);
+    events = cleaned.map((e, i) => ({ ...e, ord: i }));
     const trks = new Set(events.map((e) => e.trk).filter((t) => t != null));
     importedSmfMultiTrack = trks.size > 1;
     seq = events.length;
@@ -746,14 +773,25 @@ export function playPerformance(sink, onDone, opts = {}) {
                 banks.set(e.ch, bank);
             }
             if (e.type === 0x90 && e.b > 0) {
-                if (noteAudible(e)) {
-                    playNotes.push({ ch: e.ch, note: e.a, trk: e.trk, drum: e.drum });
+                const ch = e.ch | 0;
+                const note = e.a | 0;
+                const held = playNotes.some((n) => n.ch === ch && n.note === note);
+                if (held) {
+                    // 同键未松又 On：多为脏数据，不二次发声
+                } else {
+                    if (noteAudible(e)) {
+                        playNotes.push({ ch, note, trk: e.trk, drum: e.drum });
+                    }
+                    const bank = banks.get(e.ch) || { msb: 0, lsb: 0 };
+                    sink({ ...e, bank });
                 }
-            } else if (e.type === 0x80 || (e.type === 0x90 && e.b === 0)) {
-                playNotes = playNotes.filter((n) => n.ch !== e.ch || n.note !== e.a);
+            } else {
+                if (e.type === 0x80 || (e.type === 0x90 && e.b === 0)) {
+                    playNotes = playNotes.filter((n) => n.ch !== e.ch || n.note !== e.a);
+                }
+                const bank = banks.get(e.ch) || { msb: 0, lsb: 0 };
+                sink({ ...e, bank });
             }
-            const bank = banks.get(e.ch) || { msb: 0, lsb: 0 };
-            sink({ ...e, bank });
         }
         if (gen !== playGen) return;
         if (i < list.length) {

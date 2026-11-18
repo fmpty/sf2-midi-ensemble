@@ -26,8 +26,7 @@ const CHORD_MS = 48;
 const LANE_BASE_H = JIANPU_COLOR_MODE ? 36 : 46;
 /** 和弦每多叠一个音增加的高度 */
 const LANE_STACK_STEP = JIANPU_COLOR_MODE ? 14 : 18;
-/** 顶杠升半音在字块上方预留（px） */
-const LANE_ACC_HEADROOM = JIANPU_COLOR_MODE ? 3 : 0;
+const LANE_ACC_HEADROOM = 0;
 /** 相邻轨分隔线占高（px） */
 const LANE_ROW_GAP = 1;
 /** 轨高分页余量（px），抵消取整与描边误差 */
@@ -150,6 +149,18 @@ function eventMinWidth(dense, chordSize) {
     return 20;
 }
 
+function uniqBatchByPitch(batch) {
+    const seen = new Set();
+    const out = [];
+    for (const e of batch) {
+        const p = e.a | 0;
+        if (seen.has(p)) continue;
+        seen.add(p);
+        out.push(e);
+    }
+    return out;
+}
+
 function listToBatches(list) {
     const batches = [];
     let i = 0;
@@ -161,7 +172,7 @@ function listToBatches(list) {
             j++;
         }
         const gap = j < list.length ? list[j].ms - batch[0].ms : BEAT_MS;
-        batches.push({ batch, durKey: durClassFromGap(gap), ms: batch[0].ms });
+        batches.push({ batch: uniqBatchByPitch(batch), durKey: durClassFromGap(gap), ms: batch[0].ms });
         i = j;
     }
     return batches;

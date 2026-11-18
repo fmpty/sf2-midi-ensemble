@@ -158,16 +158,53 @@ export async function getInfo() {
     };
 }
 
-/** 请求屏幕常亮（移动端合奏时避免息屏） */
+/** 前台常亮：原生 Activity 负责 Android；Web 用 Wake Lock API，随可见性开关 */
 let wakeLock = null;
-export async function keepAwake(on) {
+let keepAwakeDesired = false;
+let keepAwakeBound = false;
+
+async function syncKeepAwake() {
     try {
-        if (!on) {
-            if (wakeLock) { await wakeLock.release(); wakeLock = null; }
+        const visible = typeof document !== 'undefined' && document.visibilityState === 'visible';
+        if (!keepAwakeDesired || !visible) {
+            if (wakeLock) {
+                await wakeLock.release();
+                wakeLock = null;
+            }
             return;
         }
-        if ('wakeLock' in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request('screen');
+        if ('wakeLock' in navigator && !wakeLock) {
+            wakeLock = await navigator.wakeLock.request('screen');
+            wakeLock.addEventListener?.('release', () => {
+                wakeLock = null;
+            });
+        }
     } catch {
-        /* 不支持则忽略 */
+        /* 不支持或系统拒绝则忽略 */
     }
+}
+
+/** 注册可见性 / 原生生命周期，仅在未退后台时保持常亮 */
+export function bindKeepAwakeLifecycle(desired = true) {
+    keepAwakeDesired = desired;
+    if (keepAwakeBound || typeof window === 'undefined') {
+        void syncKeepAwake();
+        return;
+    }
+    keepAwakeBound = true;
+    document.addEventListener('visibilitychange', () => {
+        void syncKeepAwake();
+    });
+    window.addEventListener('sf2-app-background', () => {
+        void syncKeepAwake();
+    });
+    window.addEventListener('sf2-app-foreground', () => {
+        void syncKeepAwake();
+    });
+    void syncKeepAwake();
+}
+
+export async function keepAwake(on) {
+    keepAwakeDesired = !!on;
+    await syncKeepAwake();
 }
