@@ -682,7 +682,9 @@ export class LiveJianpuPanel {
         const hideTime = this._timePageCount <= 1;
         this.pagerBar.querySelector('.jp-pager-tracks')?.classList.toggle('hidden', hideTrack);
         this.pagerBar.querySelector('.jp-pager-time')?.classList.toggle('hidden', hideTime);
-        this.pagerBar.classList.toggle('hidden', hideTrack && hideTime);
+        // 图例与翻页无关：不足一页时只藏翻页钮，不藏整条 jp-pager-bar
+        this.pagerBar.querySelector('.jp-pager-controls')?.classList.toggle('hidden', hideTrack && hideTime);
+        this.pagerBar.classList.remove('hidden');
     }
 
     renderCurrentPage() {
@@ -957,12 +959,16 @@ export class LiveJianpuPanel {
      */
     updateLiveTimeline(allEvents, trackMeta, durationMs, routeForChannel, cursorMs = 0) {
         if (!this.lanesHost || !this.innerEl) return 0;
-        const dur = Math.max(MEASURE_MS, durationMs | 0, this.durationMs || 0);
+        const enteringFromStatic = !!(this._scoreCtx && this._scoreCtx.live !== true);
+        const extendingLive = !!(this._scoreCtx && this._scoreCtx.live === true);
+        const dur = extendingLive && !enteringFromStatic
+            ? Math.max(MEASURE_MS, durationMs | 0, this.durationMs || 0)
+            : Math.max(MEASURE_MS, durationMs | 0);
         const viewW = this.scrollEl?.clientWidth || this.streamWrap?.clientWidth || 480;
         const playable = (trackMeta || []).filter((t) => t.noteOns > 0);
         const cursor = Math.max(0, cursorMs | 0);
 
-        if (!this._scoreCtx || this._scoreCtx.gen !== this._loadGen) {
+        if (!this._scoreCtx || this._scoreCtx.gen !== this._loadGen || enteringFromStatic) {
             const gen = ++this._loadGen;
             this.mutedTracks.clear();
             this.laneEls.clear();
@@ -1062,9 +1068,11 @@ export class LiveJianpuPanel {
         this.playheadEl.style.transform = `translate3d(${x}px,0,0)`;
     }
 
-    resetPlaybackCursor() {
+    resetPlaybackCursor({ skipRender = false } = {}) {
         this._timePage = 0;
         this._lastPlayheadMs = 0;
+        this._playheadPx = -1;
+        if (skipRender) return;
         if (this._scoreCtx) this.renderCurrentPage();
         else this.setPlayheadMs(0, { autoPage: false });
     }

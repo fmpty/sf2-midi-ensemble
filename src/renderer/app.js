@@ -1817,7 +1817,7 @@ function bindPerformance() {
                 return;
             }
             startRecording(state.order.map((k) => state.routes[k]).filter(Boolean));
-            liveJianpu?.resetPlaybackCursor();
+            liveJianpu?.resetPlaybackCursor({ skipRender: true });
             refreshJianpuScore({ live: true });
             log('开始录制演奏（MIDI，不录音频）', 'info');
         }

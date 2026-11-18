@@ -343,7 +343,8 @@ html[data-orient="portrait"] #live-jianpu {
     text-align: center;
 }
 .jp-pager-bar.hidden,
-.jp-pager.hidden {
+.jp-pager.hidden,
+.jp-pager-controls.hidden {
     display: none;
 }
 .jp-timeline-inner {
