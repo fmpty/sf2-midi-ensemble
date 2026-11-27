@@ -22,17 +22,17 @@ const LANE_LABEL_W = 96;
 const MEASURE_MS = 2000;
 const BEAT_MS = 500;
 const DUR_RANK = { sixteenth: 1, eighth: 2, quarter: 3, dotted: 4, half: 5, whole: 6 };
-/** 横向格宽余量：字块左右内边距 */
-const SLOT_PAD_PX = JIANPU_COLOR_MODE ? 14 : 4;
+/** 横向格宽余量：表格格略紧凑 */
+const SLOT_PAD_PX = JIANPU_COLOR_MODE ? 10 : 4;
 const SLOT_CELL_PAD_PX = 2;
 const CHORD_MS = 48;
-/** 单音基准行高（px）：彩色无八度点，比传统简谱更矮 */
+/** 单音基准行高（px）；和弦叠音按 stack 步进加高 */
 const LANE_BASE_H = JIANPU_COLOR_MODE ? 36 : 46;
-/** 和弦每多叠一个音增加的高度 */
-const LANE_STACK_STEP = JIANPU_COLOR_MODE ? 14 : 18;
+/** 和弦每多叠一个音增加的轨高（px） */
+const LANE_STACK_STEP = JIANPU_COLOR_MODE ? 11 : 18;
 const LANE_ACC_HEADROOM = 0;
-/** 相邻轨分隔线占高（px） */
-const LANE_ROW_GAP = 1;
+/** 相邻轨分隔线占高（px），与 CSS 轨间 2px 线一致 */
+const LANE_ROW_GAP = 2;
 /** 轨高分页余量（px），抵消取整与描边误差 */
 const LANE_PACK_FUDGE = 6;
 const DENSE_CHORD_N = 3;
@@ -148,6 +148,7 @@ function appendNotesToEvent(ev, notes, durKey, tonic, routeForChannel, dense) {
 }
 
 function eventMinWidth(dense, chordSize) {
+    if (JIANPU_COLOR_MODE) return 12;
     if (dense || chordSize >= DENSE_CHORD_N) return 14;
     if (chordSize >= 2) return 17;
     return 20;
@@ -488,18 +489,27 @@ function appendMeasures(rail, index, routeForChannel, layout, miFrom, miTo, page
         const grid = computeMeasureGrid(ppm, dense);
         meas.style.setProperty('--jp-slot-px', `${grid.slotPx}px`);
 
+        const occupied = new Map();
         for (const cell of groupGridCells(listToBatches(list), mi, grid)) {
+            occupied.set(cell.slot, cell);
+        }
+        const slots = grid.slotsPerMeasure | 0;
+        for (let slot = 0; slot < slots; slot++) {
             const slotEl = document.createElement('span');
             slotEl.className = 'jp-grid-cell';
-            slotEl.dataset.ms = String(cell.ms);
-            slotEl.dataset.slot = String(cell.slot);
-            slotEl.style.left = `${cell.slot * grid.slotPx}px`;
+            if (JIANPU_COLOR_MODE) slotEl.classList.add('jp-grid-cell-slot');
+            slotEl.dataset.slot = String(slot);
+            slotEl.style.left = `${slot * grid.slotPx}px`;
             slotEl.style.width = `${grid.slotPx}px`;
-            const ev = document.createElement('span');
-            ev.className = 'jp-event jp-event-grid';
-            const durKey = pickDurKeyForBatches(cell.batches);
-            appendNotesToEvent(ev, cell.notes, durKey, tonic, routeForChannel, dense);
-            slotEl.appendChild(ev);
+            const cell = occupied.get(slot);
+            if (cell?.notes?.length) {
+                slotEl.dataset.ms = String(cell.ms);
+                const ev = document.createElement('span');
+                ev.className = 'jp-event jp-event-grid';
+                const durKey = pickDurKeyForBatches(cell.batches);
+                appendNotesToEvent(ev, cell.notes, durKey, tonic, routeForChannel, dense);
+                slotEl.appendChild(ev);
+            }
             meas.appendChild(slotEl);
         }
         rail.appendChild(meas);
@@ -551,6 +561,7 @@ export class LiveJianpuPanel {
         this._trackSlices = [];
         this._lastAvailH = -1;
         this._trackSliceKey = '';
+        this._laneAvailPx = null;
         this._sliceRefitDepth = 0;
         this._notesPrepGen = 0;
         this._bindPager();
@@ -637,6 +648,27 @@ export class LiveJianpuPanel {
         return Math.max(railH, labelH);
     }
 
+    /** 当前页已绘轨占高（含轨间分隔） */
+    _measureLanesUsedPx() {
+        const host = this.lanesHost;
+        if (!host?.children?.length) return 0;
+        let total = 0;
+        for (let i = 0; i < host.children.length; i++) {
+            if (i > 0) total += LANE_ROW_GAP;
+            const r = host.children[i].getBoundingClientRect();
+            total += Math.ceil(r.height);
+        }
+        return total;
+    }
+
+    _laneAreaBudgetPx() {
+        const fromMeasure = this._laneAvailPx;
+        const base = typeof fromMeasure === 'number' && fromMeasure > 0
+            ? fromMeasure
+            : this._availableLaneHeightPx();
+        return Math.max(LANE_BASE_H, Math.floor(base));
+    }
+
     _rebuildTrackSlices(miStart, miEnd) {
         const ctx = this._scoreCtx;
         if (!ctx?.playable?.length) {
@@ -645,7 +677,7 @@ export class LiveJianpuPanel {
             this._trackSliceKey = '';
             return;
         }
-        const available = this._availableLaneHeightPx() + LANE_PACK_FUDGE;
+        const available = this._laneAreaBudgetPx();
         const slices = [];
         let i = 0;
         while (i < ctx.playable.length) {
@@ -654,13 +686,12 @@ export class LiveJianpuPanel {
             while (i + count < ctx.playable.length && count < MAX_TRACKS_PER_PAGE) {
                 const h = this._laneHeightForTrack(ctx.playable[i + count], ctx, miStart, miEnd);
                 const gap = count > 0 ? LANE_ROW_GAP : 0;
-                if (count > 0 && used + gap + h > available) break;
-                used += gap + h;
+                const need = count === 0 ? h : used + gap + h;
+                if (count > 0 && need > available) break;
+                used = need;
                 count++;
             }
-            if (!count) {
-                count = 1;
-            }
+            if (!count) count = 1;
             slices.push({ start: i, count });
             i += count;
         }
@@ -673,7 +704,7 @@ export class LiveJianpuPanel {
     }
 
     _rebuildTrackSlicesIfNeeded(miStart, miEnd) {
-        const h = this._availableLaneHeightPx();
+        const h = this._laneAreaBudgetPx();
         const key = `${miStart}|${miEnd}|${h}|${this.pxPerMs.toFixed(5)}`;
         if (this._trackSlices.length && this._trackSliceKey === key) return;
         this._trackSliceKey = key;
@@ -810,14 +841,22 @@ export class LiveJianpuPanel {
         requestAnimationFrame(() => {
             const ctx = this._scoreCtx;
             if (!ctx || ctx.gen !== this._loadGen || !this.lanesHost) return;
-            const h = this._availableLaneHeightPx();
+            const avail = this._availableLaneHeightPx();
+            const used = this._measureLanesUsedPx();
+            const sliceCount = this._trackSlices[this._trackPage]?.count ?? 0;
+            if (used > avail + 1 && sliceCount > 1) {
+                this._laneAvailPx = Math.max(LANE_BASE_H, avail - Math.ceil(used - avail));
+                this._trackSliceKey = '';
+                this._rebuildTrackSlices(miStart, miEnd);
+            }
+            const h = this._laneAreaBudgetPx();
             const key = `${miStart}|${miEnd}|${h}|${this.pxPerMs.toFixed(5)}`;
             if (key === this._trackSliceKey) return;
             this._trackSliceKey = '';
             this._rebuildTrackSlices(miStart, miEnd);
             const countAfter = this._trackSlices[this._trackPage]?.count ?? 0;
             const pagesAfter = this._trackPageCount;
-            if (countAfter > countBefore || pagesAfter < pagesBefore) {
+            if (countAfter !== countBefore || pagesAfter !== pagesBefore) {
                 this._sliceRefitDepth += 1;
                 try {
                     this.renderCurrentPage();
@@ -886,6 +925,7 @@ export class LiveJianpuPanel {
         this._timePage = 0;
         this._trackSlices = [];
         this._lastAvailH = -1;
+        this._laneAvailPx = null;
         this.hasScore = false;
         this.durationMs = 0;
         this.mutedTracks.clear();
@@ -948,6 +988,7 @@ export class LiveJianpuPanel {
         this._timePage = 0;
         this._lastPlayheadMs = 0;
         this._trackSliceKey = '';
+        this._laneAvailPx = null;
         this._sliceRefitDepth = 0;
 
         const dur = Math.max(MEASURE_MS, durationMs || MEASURE_MS);
@@ -1015,6 +1056,7 @@ export class LiveJianpuPanel {
             this._timePage = 0;
             this._lastPlayheadMs = 0;
             this._trackSliceKey = '';
+            this._laneAvailPx = null;
             this._sliceRefitDepth = 0;
             this.durationMs = dur;
             this._measuresPerView = this._calcMeasuresPerView(viewW);

@@ -394,6 +394,12 @@ html[data-orient="portrait"] #live-jianpu {
 .jp-lane + .jp-lane {
     border-top: 1px solid rgba(140, 165, 200, .35);
 }
+.live-jianpu.jp-color-mode .jp-lane {
+    gap: 0;
+}
+.live-jianpu.jp-color-mode .jp-lane + .jp-lane {
+    border-top: var(--jp-lane-gap) solid var(--jp-cell-border);
+}
 .jp-lane.muted {
     opacity: .42;
     filter: grayscale(.85);
@@ -558,14 +564,6 @@ html[data-orient="portrait"] #live-jianpu {
     width: auto;
     max-width: none;
 }
-.live-jianpu.jp-color-mode .jp-event-grid .jp-pitch-bg {
-    padding-left: 0.12em;
-    padding-right: 0.12em;
-}
-.live-jianpu.jp-color-mode .jp-measure.jp-measure-dense .jp-event-grid .jp-pitch-bg {
-    padding-left: 0.08em;
-    padding-right: 0.08em;
-}
 .live-jianpu.jp-color-mode .jp-lane {
     min-height: 0;
     contain-intrinsic-size: auto 2.25rem;
@@ -573,19 +571,74 @@ html[data-orient="portrait"] #live-jianpu {
 .live-jianpu.jp-color-mode .jp-lane-rail {
     min-height: 0;
 }
-.live-jianpu.jp-color-mode .jp-grid-cell {
-    bottom: 2px;
+.live-jianpu.jp-color-mode .jp-measure,
+.live-jianpu.jp-color-mode .jp-measure:nth-child(odd) {
+    background-image: none;
+    background-color: transparent;
+    padding-right: 0;
 }
-.live-jianpu.jp-color-mode .jp-lane.jp-lane-stack-1 .jp-grid-cell {
-    bottom: auto;
-    top: 50%;
-    transform: translateY(-50%);
+.live-jianpu.jp-color-mode .jp-measure::after {
+    display: none;
+}
+.live-jianpu.jp-color-mode .jp-grid-cell {
+    top: 0;
+    bottom: 0;
+    padding: 0;
+    align-items: stretch;
+    justify-content: stretch;
+    box-sizing: border-box;
+}
+/* 轨间仅由 .jp-lane 顶边 2px 分隔（与左侧轨头一致）；格内只画竖线 */
+.live-jianpu.jp-color-mode .jp-grid-cell.jp-grid-cell-slot {
+    border-top: none;
+    border-bottom: none;
+    border-right: var(--jp-grid-w) solid var(--jp-cell-border);
+    background: rgba(255, 255, 255, 0.03);
+}
+.live-jianpu.jp-color-mode .jp-grid-cell.jp-grid-cell-slot:first-of-type {
+    border-left: var(--jp-grid-w) solid var(--jp-cell-border);
+}
+.live-jianpu.jp-color-mode .jp-lane-rail,
+.live-jianpu.jp-color-mode .jp-lane-label {
+    margin: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+}
+.live-jianpu.jp-color-mode .jp-grid-cell .jp-event.jp-event-grid {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: stretch;
+    padding: 0;
 }
 .live-jianpu.jp-color-mode .jp-color-note {
     margin: 0;
+    flex: 1 1 0;
+    display: flex;
+    align-items: stretch;
+    justify-content: stretch;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+}
+.live-jianpu.jp-color-mode .jp-color-note + .jp-color-note {
+    border-top: var(--jp-grid-w) solid var(--jp-cell-border);
+}
+.live-jianpu.jp-color-mode .jp-lane-label {
+    border-right: var(--jp-grid-w) solid var(--jp-cell-border);
 }
 .live-jianpu.jp-color-mode .jp-chord {
-    gap: 2px;
+    gap: 0;
+    width: 100%;
+    height: 100%;
+    flex: 1 1 0;
+    min-height: 0;
+    justify-content: stretch;
+    align-items: stretch;
+    max-height: none;
 }
 .jp-chord.jp-chord-dense {
     gap: 0;
@@ -683,8 +736,12 @@ html[data-orient="portrait"] #live-jianpu {
 
 /* ---------- 彩色简谱：八度=前景色；时值=底色；升/降=背景斜分双色 ---------- */
 .live-jianpu.jp-color-mode {
-    --jp-pitch-pad-x: 0.22em;
-    --jp-pitch-pad-y: 0.08em;
+    --jp-color-fs: clamp(12px, 2.15vmin, 18px);
+    --jp-grid-w: 1px;
+    --jp-lane-gap: 2px;
+    --jp-cell-border: rgba(120, 150, 190, 0.35);
+    --jp-pitch-pad-x: 0;
+    --jp-pitch-pad-y: 0;
     --jp-acc-split: 25%;
     --jp-acc-sharp-fill: rgba(251, 207, 232, 0.52);
     --jp-acc-flat-fill: rgba(165, 243, 252, 0.52);
@@ -703,17 +760,24 @@ html[data-orient="portrait"] #live-jianpu {
     --jp-bg-whole: rgba(249, 115, 22, 0.72);
 }
 .live-jianpu.jp-color-mode .jp-color-note .jp-head {
-    display: inline-flex;
+    flex: 1 1 auto;
+    display: flex;
     align-items: center;
-    vertical-align: bottom;
-    font-size: clamp(15px, 2.6vmin, 21px);
+    justify-content: center;
+    width: 100%;
+    min-height: 0;
+    font-size: var(--jp-color-fs);
 }
 .live-jianpu.jp-color-mode .jp-pitch-bg {
     position: relative;
-    display: inline-block;
-    vertical-align: bottom;
-    font-size: 1em;
-    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    min-height: 100%;
+    font-size: var(--jp-color-fs);
+    border-radius: 0;
     padding: var(--jp-pitch-pad-y) var(--jp-pitch-pad-x);
     box-sizing: border-box;
     background: var(--jp-dur-fill, var(--jp-bg-quarter));
@@ -740,13 +804,22 @@ html[data-orient="portrait"] #live-jianpu {
 .live-jianpu.jp-color-mode .jp-color-note.jp-dur-half { --jp-dur-fill: var(--jp-bg-half); }
 .live-jianpu.jp-color-mode .jp-color-note.jp-dur-whole { --jp-dur-fill: var(--jp-bg-whole); }
 .live-jianpu.jp-color-mode .jp-color-note .jp-n {
-    font-size: 1em;
+    font-size: var(--jp-color-fs);
     font-weight: 700;
-    line-height: 1.05;
+    line-height: 1;
     display: block;
     text-align: center;
     color: inherit;
     background: transparent;
+}
+.live-jianpu.jp-color-mode .jp-color-note.drum {
+    align-items: center;
+    justify-content: center;
+    background: rgba(72, 62, 42, 0.55);
+}
+.live-jianpu.jp-color-mode .jp-color-note.drum .jp-n {
+    font-size: var(--jp-color-fs);
+    font-weight: 700;
 }
 .live-jianpu.jp-color-mode .jp-color-note.jp-oct-0 .jp-pitch-bg { color: var(--jp-oct-0); }
 .live-jianpu.jp-color-mode .jp-color-note.jp-oct-p1 .jp-pitch-bg { color: var(--jp-oct-p1); }
@@ -787,17 +860,17 @@ html[data-orient="portrait"] #live-jianpu {
 .live-jianpu.jp-color-mode .jp-lane.muted .jp-lane-meta {
     opacity: 0.65;
 }
-.live-jianpu.jp-color-mode .jp-chord.jp-chord-dense .jp-head {
-    font-size: clamp(10px, 1.85vmin, 13px);
-}
-.live-jianpu.jp-color-mode .jp-event.jp-event-dense .jp-color-note .jp-head {
-    font-size: clamp(11px, 2vmin, 14px);
-}
-.live-jianpu.jp-color-mode .jp-measure.jp-measure-dense .jp-color-note .jp-head {
-    font-size: clamp(11px, 1.95vmin, 15px);
-}
+.live-jianpu.jp-color-mode .jp-chord.jp-chord-dense .jp-head,
+.live-jianpu.jp-color-mode .jp-event.jp-event-dense .jp-color-note .jp-head,
+.live-jianpu.jp-color-mode .jp-measure.jp-measure-dense .jp-color-note .jp-head,
 .live-jianpu.jp-color-mode .jp-lane-busy .jp-lane-rail .jp-color-note .jp-head {
-    font-size: clamp(11px, 2vmin, 16px);
+    font-size: var(--jp-color-fs);
+}
+.live-jianpu.jp-color-mode .jp-chord.jp-chord-dense .jp-n,
+.live-jianpu.jp-color-mode .jp-event.jp-event-dense .jp-color-note .jp-n,
+.live-jianpu.jp-color-mode .jp-measure.jp-measure-dense .jp-color-note .jp-n,
+.live-jianpu.jp-color-mode .jp-lane-busy .jp-lane-rail .jp-color-note .jp-n {
+    font-size: var(--jp-color-fs);
 }
 .live-jianpu:not(.jp-color-mode) .jp-color-legend {
     display: none;
@@ -809,7 +882,7 @@ html[data-orient="portrait"] #live-jianpu {
     flex-direction: column;
     justify-content: center;
     align-self: stretch;
-    gap: 3px;
+    gap: 0;
     font-size: 10px;
     line-height: 1.35;
     color: var(--muted);
@@ -821,9 +894,9 @@ html[data-orient="portrait"] #live-jianpu {
 .jp-legend-line {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: stretch;
     justify-content: flex-start;
-    gap: 3px 4px;
+    gap: 0;
 }
 .jp-legend-tag {
     flex: none;
@@ -836,23 +909,60 @@ html[data-orient="portrait"] #live-jianpu {
 .jp-chip {
     display: inline-flex;
     align-items: center;
-    padding: 1px 5px;
-    border-radius: 4px;
+    justify-content: center;
+    padding: 2px 5px;
+    border-radius: 0;
     font-size: 9px;
+    font-weight: 700;
     white-space: nowrap;
     border: 1px solid rgba(255, 255, 255, 0.08);
+    box-sizing: border-box;
+    min-height: 1.35em;
+    min-width: 1.85em;
+}
+.live-jianpu.jp-color-mode .jp-color-legend {
+    display: table;
+    border-collapse: collapse;
+    border-spacing: 0;
+    border-left: var(--jp-grid-w) solid var(--jp-cell-border);
+    width: auto;
+    max-width: 100%;
+}
+.live-jianpu.jp-color-mode .jp-legend-line {
+    display: table-row;
+}
+.live-jianpu.jp-color-mode .jp-legend-line .jp-legend-tag,
+.live-jianpu.jp-color-mode .jp-legend-line .jp-chip {
+    display: table-cell;
+    vertical-align: middle;
+    border-radius: 0;
+    border: var(--jp-grid-w) solid var(--jp-cell-border);
+    margin: 0;
+    box-sizing: border-box;
+}
+.live-jianpu.jp-color-mode .jp-legend-line .jp-legend-tag {
+    padding: 2px 6px;
+    text-align: center;
+    background: rgba(255, 255, 255, 0.03);
+}
+.live-jianpu.jp-color-mode .jp-chip {
+    font-size: max(9px, calc(var(--jp-color-fs, 12px) * 0.72));
+    line-height: 1;
 }
 .live-jianpu.jp-color-mode .jp-chip.jp-oct-0 {
     color: var(--jp-oct-0);
-    background: rgba(0, 0, 0, 0.28);
+    background: var(--jp-bg-quarter);
 }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-p1 { color: var(--jp-oct-p1); background: rgba(0, 0, 0, 0.28); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-p2 { color: var(--jp-oct-p2); background: rgba(0, 0, 0, 0.28); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-p3 { color: var(--jp-oct-p3); background: rgba(0, 0, 0, 0.28); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-m1 { color: var(--jp-oct-m1); background: rgba(0, 0, 0, 0.28); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-m2 { color: var(--jp-oct-m2); background: rgba(0, 0, 0, 0.28); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-m3 { color: var(--jp-oct-m3); background: rgba(0, 0, 0, 0.28); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-drum { color: #b8a882; background: rgba(0, 0, 0, 0.28); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-p1 { color: var(--jp-oct-p1); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-p2 { color: var(--jp-oct-p2); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-p3 { color: var(--jp-oct-p3); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-m1 { color: var(--jp-oct-m1); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-m2 { color: var(--jp-oct-m2); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-m3 { color: var(--jp-oct-m3); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-drum {
+    color: #b8a882;
+    background: rgba(72, 62, 42, 0.55);
+}
 .live-jianpu.jp-color-mode .jp-chip.jp-dur-quarter { color: #f1f5f9; background: var(--jp-bg-quarter); }
 .live-jianpu.jp-color-mode .jp-chip.jp-dur-dotted { color: #eff6ff; background: var(--jp-bg-dotted); }
 .live-jianpu.jp-color-mode .jp-chip.jp-dur-eighth { color: #ecfdf5; background: var(--jp-bg-eighth); }

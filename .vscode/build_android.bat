@@ -7,6 +7,17 @@ echo.
 echo 【F6 编译 Android】打包 + 装平板 + 跟日志（Ctrl+C 停）
 echo.
 
+REM 避免 Gradle FileLockContentionHandler 端口占用（BindException）
+set "JAVA_HOME="
+for /d %%J in ("%~dp0..\.tools\jdk21\jdk-*") do set "JAVA_HOME=%%~fJ"
+if defined JAVA_HOME (
+    pushd "%~dp0..\android"
+    call gradlew.bat --stop >nul 2>&1
+    popd
+    REM 残留 Gradle java 进程会导致 BindException，仅结束 commandLine 含 gradle 的 java.exe
+    powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='java.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gradle' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+)
+
 call npm run mobile:android
 if errorlevel 1 (
     echo.
