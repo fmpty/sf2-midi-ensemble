@@ -212,26 +212,33 @@ html[data-orient="landscape"] #pane-more > .panel.grow {
 #pane-play {
     min-height: 0;
 }
-/* 横屏无简谱：键盘贴底 */
-html[data-orient="landscape"] #pane-play:not(.has-accomp-score) {
-    justify-content: flex-end;
-}
-html[data-orient="landscape"] #pane-play:not(.has-accomp-score) > .piano-wrap {
-    flex: 0 1 auto;
-    margin-top: auto;
-}
-/* 横屏有简谱：简谱在上、键盘高度随内容 */
-html[data-orient="landscape"] #pane-play.has-accomp-score > .piano-wrap {
-    flex: 0 0 auto;
-    min-height: 0;
-    margin-top: 0;
-}
-html[data-orient="landscape"] #pane-play.has-accomp-score > .live-jianpu:not(.hidden) {
+/* 横屏：简谱占上，底栏+钢琴贴底（见 .jp-pager-bar margin-top） */
+html[data-orient="landscape"] #pane-play > #live-jianpu:not(.hidden) {
     flex: 1 1 0;
     min-height: 0;
-    max-height: none;
-    display: flex;
-    flex-direction: column;
+    order: 1;
+}
+html[data-orient="landscape"] #pane-play > .jp-pager-bar:not(.hidden) {
+    flex: none;
+    order: 2;
+    margin-top: 0;
+    width: 100%;
+    box-sizing: border-box;
+    border: 1px solid var(--line);
+    border-bottom: none;
+    border-radius: var(--radius) var(--radius) 0 0;
+    background: linear-gradient(180deg, rgba(22, 30, 42, .96), rgba(18, 24, 34, .92));
+}
+html[data-orient="landscape"] #pane-play.piano-collapsed > .jp-pager-bar:not(.hidden) {
+    border-bottom: 1px solid var(--line);
+    border-radius: var(--radius);
+}
+html[data-orient="landscape"] #pane-play > .piano-wrap {
+    flex: 0 0 auto;
+    order: 3;
+    min-height: 0;
+    margin-top: 0;
+    padding-top: 0;
 }
 /* 竖屏：与未加简谱前一致，键盘区撑满中间高度（勿 flex-shrink） */
 html[data-orient="portrait"] #pane-play > .piano-wrap {
@@ -241,8 +248,11 @@ html[data-orient="portrait"] #pane-play > .piano-wrap {
 }
 html[data-orient="landscape"] #pane-play {
     min-height: 0;
+    gap: 2px;
 }
 html[data-orient="landscape"] .live-jianpu:not(.hidden) {
+    display: flex;
+    flex-direction: column;
     width: 100%;
     align-self: stretch;
     box-sizing: border-box;
@@ -252,10 +262,95 @@ html[data-orient="landscape"] .live-jianpu:not(.hidden) {
     border-radius: var(--radius);
     background: linear-gradient(180deg, rgba(26, 35, 50, .92), rgba(18, 24, 34, .88));
 }
+html[data-orient="landscape"] .live-jianpu-stream-wrap.hidden {
+    display: none !important;
+}
+html[data-orient="landscape"] #pane-play.piano-collapsed > .piano-wrap {
+    display: none;
+}
+html[data-orient="portrait"] #pane-play.piano-collapsed > .piano-wrap {
+    display: flex;
+}
+html[data-orient="portrait"] .jp-pager-bar {
+    display: none !important;
+}
+html[data-orient="portrait"] #pane-play > .play-bar.bottom {
+    display: flex !important;
+    flex: none;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 4px 8px 6px;
+    align-items: center;
+    justify-content: stretch;
+}
+html[data-orient="portrait"] #pane-play > .play-bar.bottom .jp-play-ctrls {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
+}
+html[data-orient="portrait"] #pane-play > .play-bar.bottom .jp-play-ctrls .jp-master-vol {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+}
+html[data-orient="portrait"] #pane-play > .play-bar.bottom .jp-play-ctrls .slider.grow {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+}
+html[data-orient="portrait"] #pane-play > .play-bar.bottom .jp-play-ctrls .octave-ctrl {
+    flex: none;
+}
+html[data-orient="portrait"] #pane-play > .play-bar.bottom .jp-play-ctrls label.slider {
+    display: inline-flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    white-space: nowrap;
+    gap: 6px;
+}
+.jp-master-vol {
+    gap: 4px;
+}
+.jp-vol-slider-inline {
+    flex: 1 1 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+}
+.jp-vol-slider-inline input[type="range"] {
+    flex: 1 1 0;
+    min-width: 2.5rem;
+    width: auto;
+    max-width: none;
+}
+.jp-master-vol .jp-vol-slider-inline .val {
+    flex: none;
+    width: auto;
+    min-width: 1.6em;
+    padding-left: 0;
+    text-align: left;
+    font-size: 12px;
+}
+html[data-orient="portrait"] .jp-piano-fold {
+    display: none;
+}
+.jp-piano-fold {
+    flex: none;
+    min-width: 3.4em;
+    padding-left: 6px;
+    padding-right: 6px;
+}
 html[data-orient="landscape"] .live-jianpu.hidden {
     display: none;
 }
-/* 竖屏不显示伴奏简谱，演奏页布局与原先一致 */
+/* 竖屏不显示伴奏简谱与横屏底栏，演奏页布局与原先一致 */
 html[data-orient="portrait"] #live-jianpu {
     display: none !important;
 }
@@ -298,24 +393,90 @@ html[data-orient="portrait"] #live-jianpu {
     display: flex;
     flex-direction: row;
     align-items: center;
-    gap: 10px;
-    padding: 4px 6px;
-    min-height: 2.75em;
+    flex-wrap: nowrap;
+    gap: 8px;
+    padding: 2px 6px;
+    min-height: 2.35em;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+}
+.jp-pager-bar .jp-play-ctrls {
+    flex: 1 1 0;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 8px;
+    margin-left: 0;
+    order: 1;
+    min-width: 6.5rem;
+    max-width: none;
+}
+.jp-pager-bar .jp-play-ctrls .jp-piano-fold {
+    flex: none;
+    min-width: 3.6em;
+}
+.jp-pager-bar .jp-play-ctrls .octave-ctrl {
+    flex: none;
+    display: flex;
+    flex-direction: row;
+    gap: 4px;
+}
+.jp-pager-bar .jp-play-ctrls .octave-ctrl .mini {
+    min-width: 3.5em;
+}
+.jp-pager-bar .jp-color-legend {
+    order: 2;
+    flex: 0 0 auto;
+    min-width: 0;
+}
+.jp-pager-bar .jp-pager-controls {
+    order: 3;
+    margin-left: auto;
+    flex: none;
+}
+.jp-pager-bar .jp-play-ctrls label.slider {
+    display: inline-flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    white-space: nowrap;
+    gap: 6px;
+}
+.jp-pager-bar .jp-play-ctrls .jp-master-vol {
+    flex: 1 1 0;
+    min-width: 5rem;
+    max-width: none;
+}
+.jp-pager-bar .jp-play-ctrls .slider.grow {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+}
+.jp-pager-bar .jp-play-ctrls label.slider.jp-master-vol {
+    gap: 4px;
+}
+.jp-pager-bar .jp-play-ctrls .jp-vol-slider-inline input[type="range"] {
+    min-width: 2rem;
+}
+#pane-play > .play-bar.bottom:empty {
+    display: none;
 }
 .jp-pager-controls {
-    flex: none;
     display: flex;
     flex-direction: row;
     align-items: center;
     gap: 6px;
-    align-self: stretch;
+    align-self: center;
     padding: 2px 0;
+    flex: 0 0 auto;
 }
 .jp-pager {
     display: flex;
     align-items: center;
     gap: 4px;
-    flex: none;
+    flex: 0 0 auto;
 }
 .jp-pager-time {
     justify-content: flex-start;
@@ -735,7 +896,8 @@ html[data-orient="portrait"] #live-jianpu {
 }
 
 /* ---------- 彩色简谱：八度=前景色；时值=底色；升/降=背景斜分双色 ---------- */
-.live-jianpu.jp-color-mode {
+.live-jianpu.jp-color-mode,
+.jp-pager-bar.jp-color-mode {
     --jp-color-fs: clamp(12px, 2.15vmin, 18px);
     --jp-grid-w: 1px;
     --jp-lane-gap: 2px;
@@ -872,11 +1034,12 @@ html[data-orient="portrait"] #live-jianpu {
 .live-jianpu.jp-color-mode .jp-lane-busy .jp-lane-rail .jp-color-note .jp-n {
     font-size: var(--jp-color-fs);
 }
-.live-jianpu:not(.jp-color-mode) .jp-color-legend {
+.live-jianpu:not(.jp-color-mode) .jp-color-legend,
+.jp-pager-bar:not(.jp-color-mode) .jp-color-legend {
     display: none;
 }
 .jp-color-legend {
-    flex: 1 1 auto;
+    flex: 1 1 12rem;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -920,56 +1083,92 @@ html[data-orient="portrait"] #live-jianpu {
     min-height: 1.35em;
     min-width: 1.85em;
 }
-.live-jianpu.jp-color-mode .jp-color-legend {
+.live-jianpu.jp-color-mode .jp-color-legend .jp-chip,
+.jp-pager-bar.jp-color-mode .jp-color-legend .jp-chip {
+    min-width: 0;
+    min-height: 1.35em;
+}
+.live-jianpu.jp-color-mode .jp-color-legend,
+.jp-pager-bar.jp-color-mode .jp-color-legend {
+    flex: 0 1 auto;
+    align-self: center;
     display: table;
+    table-layout: auto;
     border-collapse: collapse;
     border-spacing: 0;
     border-left: var(--jp-grid-w) solid var(--jp-cell-border);
-    width: auto;
+    width: max-content;
     max-width: 100%;
 }
-.live-jianpu.jp-color-mode .jp-legend-line {
+.live-jianpu.jp-color-mode .jp-legend-line,
+.jp-pager-bar.jp-color-mode .jp-legend-line {
     display: table-row;
 }
 .live-jianpu.jp-color-mode .jp-legend-line .jp-legend-tag,
-.live-jianpu.jp-color-mode .jp-legend-line .jp-chip {
+.live-jianpu.jp-color-mode .jp-legend-line .jp-chip,
+.jp-pager-bar.jp-color-mode .jp-legend-line .jp-legend-tag,
+.jp-pager-bar.jp-color-mode .jp-legend-line .jp-chip {
     display: table-cell;
     vertical-align: middle;
     border-radius: 0;
     border: var(--jp-grid-w) solid var(--jp-cell-border);
     margin: 0;
     box-sizing: border-box;
+    white-space: nowrap;
+    width: 1px;
 }
-.live-jianpu.jp-color-mode .jp-legend-line .jp-legend-tag {
-    padding: 2px 6px;
+.live-jianpu.jp-color-mode .jp-legend-line .jp-legend-tag,
+.jp-pager-bar.jp-color-mode .jp-legend-line .jp-legend-tag {
+    padding: 2px 4px;
+    font-size: 9px;
+    font-weight: 600;
+    min-width: 0;
     text-align: center;
     background: rgba(255, 255, 255, 0.03);
 }
-.live-jianpu.jp-color-mode .jp-chip {
-    font-size: max(9px, calc(var(--jp-color-fs, 12px) * 0.72));
-    line-height: 1;
+.live-jianpu.jp-color-mode .jp-legend-line .jp-chip,
+.jp-pager-bar.jp-color-mode .jp-legend-line .jp-chip {
+    padding: 2px 4px;
+    font-size: 9px;
+    line-height: 1.1;
+    min-width: 0;
 }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-0 {
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-0,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-0 {
     color: var(--jp-oct-0);
     background: var(--jp-bg-quarter);
 }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-p1 { color: var(--jp-oct-p1); background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-p2 { color: var(--jp-oct-p2); background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-p3 { color: var(--jp-oct-p3); background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-m1 { color: var(--jp-oct-m1); background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-m2 { color: var(--jp-oct-m2); background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-m3 { color: var(--jp-oct-m3); background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-chip.jp-oct-drum {
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-p1,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-p1 { color: var(--jp-oct-p1); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-p2,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-p2 { color: var(--jp-oct-p2); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-p3,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-p3 { color: var(--jp-oct-p3); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-m1,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-m1 { color: var(--jp-oct-m1); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-m2,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-m2 { color: var(--jp-oct-m2); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-m3,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-m3 { color: var(--jp-oct-m3); background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-oct-drum,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-oct-drum {
     color: #b8a882;
     background: rgba(72, 62, 42, 0.55);
 }
-.live-jianpu.jp-color-mode .jp-chip.jp-dur-quarter { color: #f1f5f9; background: var(--jp-bg-quarter); }
-.live-jianpu.jp-color-mode .jp-chip.jp-dur-dotted { color: #eff6ff; background: var(--jp-bg-dotted); }
-.live-jianpu.jp-color-mode .jp-chip.jp-dur-eighth { color: #ecfdf5; background: var(--jp-bg-eighth); }
-.live-jianpu.jp-color-mode .jp-chip.jp-dur-sixteenth { color: #ecfeff; background: var(--jp-bg-sixteenth); }
-.live-jianpu.jp-color-mode .jp-chip.jp-dur-half { color: #422006; background: var(--jp-bg-half); }
-.live-jianpu.jp-color-mode .jp-chip.jp-dur-whole { color: #431407; background: var(--jp-bg-whole); }
-.live-jianpu.jp-color-mode .jp-chip.jp-acc-sharp {
+.live-jianpu.jp-color-mode .jp-chip.jp-dur-quarter,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-dur-quarter { color: #f1f5f9; background: var(--jp-bg-quarter); }
+.live-jianpu.jp-color-mode .jp-chip.jp-dur-dotted,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-dur-dotted { color: #eff6ff; background: var(--jp-bg-dotted); }
+.live-jianpu.jp-color-mode .jp-chip.jp-dur-eighth,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-dur-eighth { color: #ecfdf5; background: var(--jp-bg-eighth); }
+.live-jianpu.jp-color-mode .jp-chip.jp-dur-sixteenth,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-dur-sixteenth { color: #ecfeff; background: var(--jp-bg-sixteenth); }
+.live-jianpu.jp-color-mode .jp-chip.jp-dur-half,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-dur-half { color: #422006; background: var(--jp-bg-half); }
+.live-jianpu.jp-color-mode .jp-chip.jp-dur-whole,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-dur-whole { color: #431407; background: var(--jp-bg-whole); }
+.live-jianpu.jp-color-mode .jp-chip.jp-acc-sharp,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-acc-sharp {
     color: #f8fafc;
     background: linear-gradient(
         to top left,
@@ -977,7 +1176,8 @@ html[data-orient="portrait"] #live-jianpu {
         var(--jp-bg-quarter) var(--jp-acc-split)
     );
 }
-.live-jianpu.jp-color-mode .jp-chip.jp-acc-flat {
+.live-jianpu.jp-color-mode .jp-chip.jp-acc-flat,
+.jp-pager-bar.jp-color-mode .jp-chip.jp-acc-flat {
     color: #f8fafc;
     background: linear-gradient(
         to top right,

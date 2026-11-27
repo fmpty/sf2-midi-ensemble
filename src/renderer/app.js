@@ -1937,6 +1937,23 @@ function bindUI() {
     resetRescanButton();
     if (dom.btnOctDown) dom.btnOctDown.addEventListener('click', () => shiftPianoOctave(-1));
     if (dom.btnOctUp) dom.btnOctUp.addEventListener('click', () => shiftPianoOctave(1));
+    if (dom.btnPianoFold) {
+        const pane = document.getElementById('pane-play');
+        const syncFoldUi = () => {
+            const collapsed = pane?.classList.contains('piano-collapsed');
+            dom.btnPianoFold.textContent = collapsed ? '钢琴 ▲' : '钢琴 ▼';
+            dom.btnPianoFold.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+            dom.btnPianoFold.title = collapsed ? '展开钢琴' : '收起钢琴';
+        };
+        dom.btnPianoFold.addEventListener('click', () => {
+            pane?.classList.toggle('piano-collapsed');
+            syncFoldUi();
+            scheduleSyncJianpuPianoMetrics();
+            renderPiano();
+            liveJianpu?.refitViewport();
+        });
+        syncFoldUi();
+    }
     dom.btnLoadBank.addEventListener('click', async () => {
         const files = await openSoundfont();
         if (!files || !files.length) return;
@@ -2015,7 +2032,7 @@ async function main() {
     installPerformanceCapture(engine);
     const ids = ['btn-start', 'start-overlay', 'status-audio', 'audio-dot', 'master-volume', 'master-volume-val',
         'voice-cap', 'voice-cap-val', 'bank-list', 'bank-count', 'btn-load-bank', 'device-list', 'btn-rescan',
-        'btn-reset', 'kbd-toggle', 'piano', 'btn-oct-down', 'btn-oct-up',
+        'btn-reset', 'kbd-toggle', 'piano', 'btn-oct-down', 'btn-oct-up', 'btn-piano-fold',
         'stat-rate', 'stat-latency',
         'stat-voices', 'log', 'app-version', 'low-latency', 'tabs', 'dev-count'];
     ids.forEach((id) => { dom[camel(id)] = el(id); });
@@ -2103,10 +2120,20 @@ async function main() {
         window.addEventListener('layout-change', (ev) => {
             const orient = ev.detail?.orient || document.documentElement.dataset.orient || '';
             liveJianpu.syncVisible();
+            const pane = document.getElementById('pane-play');
+            if (orient === 'portrait') pane?.classList.remove('piano-collapsed');
+            if (dom.btnPianoFold && pane) {
+                const collapsed = pane.classList.contains('piano-collapsed');
+                dom.btnPianoFold.textContent = collapsed ? '钢琴 ▲' : '钢琴 ▼';
+                dom.btnPianoFold.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+                dom.btnPianoFold.title = collapsed ? '展开钢琴' : '收起钢琴';
+            }
             if (orient === 'landscape' && lastJianpuOrient !== 'landscape' && hasPerformance()) {
                 refreshJianpuScore();
             }
             lastJianpuOrient = orient;
+            scheduleSyncJianpuPianoMetrics();
+            renderPiano();
         });
         window.addEventListener('orientationchange', () => {
             setTimeout(() => {

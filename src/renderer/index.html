@@ -65,19 +65,9 @@
                             <div class="live-jianpu-pages jp-lanes"></div>
                         </div>
                     </div>
-                    <div class="jp-pager-bar">
-                        <div class="jp-pager-controls">
-                            <div class="jp-pager jp-pager-tracks">
-                                <button type="button" class="jp-page-btn mini" data-page="track-prev" aria-label="上一组轨">▲</button>
-                                <span class="jp-page-num" id="jp-track-page"></span>
-                                <button type="button" class="jp-page-btn mini" data-page="track-next" aria-label="下一组轨">▼</button>
-                            </div>
-                            <div class="jp-pager jp-pager-time">
-                                <button type="button" class="jp-page-btn mini" data-page="time-prev" aria-label="上一页时间">◀</button>
-                                <span class="jp-page-num" id="jp-time-page"></span>
-                                <button type="button" class="jp-page-btn mini" data-page="time-next" aria-label="下一页时间">▶</button>
-                            </div>
-                        </div>
+                </div>
+            </div>
+            <div class="jp-pager-bar hidden" id="jp-pager-bar" aria-hidden="true">
                         <span class="jp-color-legend" aria-label="彩色简谱图例">
                             <span class="jp-legend-line">
                                 <span class="jp-legend-tag">八度</span>
@@ -102,20 +92,35 @@
                                 <span class="jp-chip jp-acc-flat">降 \</span>
                             </span>
                         </span>
-                    </div>
-                </div>
+                        <div class="jp-pager-controls">
+                            <div class="jp-pager jp-pager-time">
+                                <button type="button" class="jp-page-btn mini" data-page="time-prev" aria-label="上一页时间">◀</button>
+                                <span class="jp-page-num" id="jp-time-page"></span>
+                                <button type="button" class="jp-page-btn mini" data-page="time-next" aria-label="下一页时间">▶</button>
+                            </div>
+                            <div class="jp-pager jp-pager-tracks">
+                                <button type="button" class="jp-page-btn mini" data-page="track-prev" aria-label="上一组轨">▲</button>
+                                <span class="jp-page-num" id="jp-track-page"></span>
+                                <button type="button" class="jp-page-btn mini" data-page="track-next" aria-label="下一组轨">▼</button>
+                            </div>
+                        </div>
             </div>
             <div class="piano-wrap">
                 <div id="piano" class="piano"></div>
             </div>
             <div class="play-bar bottom">
-                <label class="slider grow">主音量
-                    <input id="master-volume" type="range" min="0" max="1.5" step="0.01" value="0.9" />
-                    <span id="master-volume-val" class="val">90</span>
-                </label>
-                <div class="octave-ctrl">
-                    <button type="button" id="btn-oct-down" class="mini">八度 −</button>
-                    <button type="button" id="btn-oct-up" class="mini">八度 +</button>
+                <div class="play-ctrls-host jp-play-ctrls">
+                    <button type="button" id="btn-piano-fold" class="mini jp-piano-fold" aria-expanded="true" title="收起钢琴">钢琴 ▼</button>
+                    <label class="slider grow jp-master-vol">主音量
+                        <span class="jp-vol-slider-inline">
+                            <input id="master-volume" type="range" min="0" max="1.5" step="0.01" value="0.9" />
+                            <span id="master-volume-val" class="val">90</span>
+                        </span>
+                    </label>
+                    <div class="octave-ctrl">
+                        <button type="button" id="btn-oct-down" class="mini">八度 −</button>
+                        <button type="button" id="btn-oct-up" class="mini">八度 +</button>
+                    </div>
                 </div>
             </div>
         </section>

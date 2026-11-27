@@ -530,15 +530,17 @@ function fillLaneRailPage(rail, pageNotes, routeForChannel, layout, miStart, miE
 export class LiveJianpuPanel {
     constructor(root) {
         this.root = root;
+        this.pagerBar =
+            document.getElementById('jp-pager-bar') || root?.querySelector('.jp-pager-bar');
+        this.trackPageEl = document.getElementById('jp-track-page');
+        this.timePageEl = document.getElementById('jp-time-page');
         if (JIANPU_COLOR_MODE && root) root.classList.add('jp-color-mode');
+        if (JIANPU_COLOR_MODE && this.pagerBar) this.pagerBar.classList.add('jp-color-mode');
         this.streamWrap = root?.querySelector('.live-jianpu-stream-wrap');
         this.scrollEl = root?.querySelector('.jp-timeline-scroll');
         this.innerEl = root?.querySelector('.jp-timeline-inner');
         this.playheadEl = root?.querySelector('.jp-playhead');
         this.lanesHost = root?.querySelector('.jp-lanes') || root?.querySelector('.live-jianpu-pages');
-        this.pagerBar = root?.querySelector('.jp-pager-bar');
-        this.trackPageEl = root?.querySelector('#jp-track-page');
-        this.timePageEl = root?.querySelector('#jp-time-page');
         this.hasScore = false;
         this.durationMs = 0;
         this.pxPerMs = 0.04;
@@ -565,6 +567,10 @@ export class LiveJianpuPanel {
         this._sliceRefitDepth = 0;
         this._notesPrepGen = 0;
         this._bindPager();
+        this._mountPlayCtrls();
+        this._viewportObs = null;
+        this._viewportObsH = 0;
+        this._ensureViewportObserver();
     }
 
     _bindPager() {
@@ -601,9 +607,9 @@ export class LiveJianpuPanel {
         const scroll = this.scrollEl;
         if (scroll) {
             const sh = scroll.clientHeight;
-            if (sh >= 24) return Math.max(40, sh);
+            if (sh >= 24) return Math.max(LANE_BASE_H, sh);
             const sr = scroll.getBoundingClientRect();
-            if (sr.height >= 24) return Math.max(40, Math.round(sr.height));
+            if (sr.height >= 24) return Math.max(LANE_BASE_H, Math.round(sr.height));
         }
         const wrap = this.streamWrap;
         if (wrap) {
@@ -612,22 +618,21 @@ export class LiveJianpuPanel {
                 const wr = wrap.getBoundingClientRect();
                 if (wr.height >= 24) h = wr.height;
             }
-            if (h >= 24) {
-                let pager = 0;
-                if (this.pagerBar && !this.pagerBar.classList.contains('hidden')) {
-                    pager = this.pagerBar.offsetHeight || 0;
-                }
-                return Math.max(40, Math.round(h - pager));
+            if (h >= 24) return Math.max(LANE_BASE_H, Math.round(h));
+        }
+        const root = this.root;
+        if (root && !root.classList.contains('hidden')) {
+            const rh = root.clientHeight;
+            if (rh >= 32) {
+                const head = root.querySelector('.live-jianpu-head');
+                const headH = head ? head.offsetHeight : 0;
+                return Math.max(LANE_BASE_H, Math.round(rh - headH - 4));
             }
         }
         const pane = document.getElementById('pane-play');
         const pr = pane?.getBoundingClientRect();
         if (pr?.height >= 48) {
-            let pager = 0;
-            if (this.pagerBar && !this.pagerBar.classList.contains('hidden')) {
-                pager = this.pagerBar.offsetHeight || 22;
-            }
-            return Math.max(40, Math.round(pr.height * 0.42 - pager));
+            return Math.max(LANE_BASE_H, Math.round(pr.height * 0.48));
         }
         return 120;
     }
@@ -687,7 +692,7 @@ export class LiveJianpuPanel {
                 const h = this._laneHeightForTrack(ctx.playable[i + count], ctx, miStart, miEnd);
                 const gap = count > 0 ? LANE_ROW_GAP : 0;
                 const need = count === 0 ? h : used + gap + h;
-                if (count > 0 && need > available) break;
+                if (count > 0 && need > available + LANE_PACK_FUDGE) break;
                 used = need;
                 count++;
             }
@@ -715,16 +720,16 @@ export class LiveJianpuPanel {
         if (!this._scoreCtx || this._scoreCtx.gen !== this._loadGen) return;
         if (action === 'time-prev' && this._timePage > 0) {
             this._timePage--;
-            this.renderCurrentPage();
+            this.renderCurrentPage({ measureWindowChanged: true });
         } else if (action === 'time-next' && this._timePage < this._timePageCount - 1) {
             this._timePage++;
-            this.renderCurrentPage();
+            this.renderCurrentPage({ measureWindowChanged: true });
         } else if (action === 'track-prev' && this._trackPage > 0) {
             this._trackPage--;
-            this.renderCurrentPage();
+            this.renderCurrentPage({ measureWindowChanged: false });
         } else if (action === 'track-next' && this._trackPage < this._trackPageCount - 1) {
             this._trackPage++;
-            this.renderCurrentPage();
+            this.renderCurrentPage({ measureWindowChanged: false });
         }
     }
 
@@ -733,8 +738,10 @@ export class LiveJianpuPanel {
         const tt = this._trackPageCount;
         const mp = this._timePage + 1;
         const mt = this._timePageCount;
-        if (this.trackPageEl) this.trackPageEl.textContent = tt > 1 ? `${tp}/${tt}` : '';
-        if (this.timePageEl) this.timePageEl.textContent = mt > 1 ? `${mp}/${mt}` : '';
+        const hideTrack = this._trackPageCount <= 1;
+        const hideTime = this._timePageCount <= 1;
+        if (this.trackPageEl) this.trackPageEl.textContent = hideTrack ? '' : `${tp}/${tt}`;
+        if (this.timePageEl) this.timePageEl.textContent = hideTime ? '' : `${mp}/${mt}`;
         if (!this.pagerBar) return;
         const prevT = this.pagerBar.querySelector('[data-page="track-prev"]');
         const nextT = this.pagerBar.querySelector('[data-page="track-next"]');
@@ -744,16 +751,16 @@ export class LiveJianpuPanel {
         if (nextT) nextT.disabled = this._trackPage >= this._trackPageCount - 1;
         if (prevM) prevM.disabled = this._timePage <= 0;
         if (nextM) nextM.disabled = this._timePage >= this._timePageCount - 1;
-        const hideTrack = this._trackPageCount <= 1;
-        const hideTime = this._timePageCount <= 1;
         this.pagerBar.querySelector('.jp-pager-tracks')?.classList.toggle('hidden', hideTrack);
         this.pagerBar.querySelector('.jp-pager-time')?.classList.toggle('hidden', hideTime);
-        // 图例与翻页无关：不足一页时只藏翻页钮，不藏整条 jp-pager-bar
-        this.pagerBar.querySelector('.jp-pager-controls')?.classList.toggle('hidden', hideTrack && hideTime);
-        this.pagerBar.classList.remove('hidden');
     }
 
-    renderCurrentPage() {
+    /**
+     * @param {{ measureWindowChanged?: boolean }} [opts]
+     * measureWindowChanged：时间翻页为 true（须重算轨分页与 refit）；仅轨翻页为 false。
+     */
+    renderCurrentPage(opts = {}) {
+        const measureWindowChanged = opts.measureWindowChanged !== false;
         const ctx = this._scoreCtx;
         if (!ctx || ctx.gen !== this._loadGen || !this.lanesHost) return;
 
@@ -767,7 +774,9 @@ export class LiveJianpuPanel {
 
         const countBefore = this._trackSlices[this._trackPage]?.count ?? 0;
         const pagesBefore = this._trackPageCount;
-        this._rebuildTrackSlicesIfNeeded(miStart, miEnd);
+        if (measureWindowChanged || !this._trackSlices.length) {
+            this._rebuildTrackSlicesIfNeeded(miStart, miEnd);
+        }
         const slice = this._trackSlices[this._trackPage];
         if (!slice && ctx.playable.length) {
             this._trackSliceKey = '';
@@ -833,7 +842,9 @@ export class LiveJianpuPanel {
         this._updatePagerUi();
         this._playheadPx = -1;
         this.setPlayheadMs(this._lastPlayheadMs, { autoPage: false });
-        this._scheduleTrackSliceRefit(miStart, miEnd, countBefore, pagesBefore);
+        if (measureWindowChanged) {
+            this._scheduleTrackSliceRefit(miStart, miEnd, countBefore, pagesBefore);
+        }
     }
 
     _scheduleTrackSliceRefit(miStart, miEnd, countBefore, pagesBefore) {
@@ -841,13 +852,31 @@ export class LiveJianpuPanel {
         requestAnimationFrame(() => {
             const ctx = this._scoreCtx;
             if (!ctx || ctx.gen !== this._loadGen || !this.lanesHost) return;
+            this._laneAvailPx = null;
             const avail = this._availableLaneHeightPx();
             const used = this._measureLanesUsedPx();
-            const sliceCount = this._trackSlices[this._trackPage]?.count ?? 0;
-            if (used > avail + 1 && sliceCount > 1) {
+            const slice = this._trackSlices[this._trackPage];
+            const sliceCount = slice?.count ?? 0;
+            if (used > avail + LANE_PACK_FUDGE && sliceCount > 1) {
                 this._laneAvailPx = Math.max(LANE_BASE_H, avail - Math.ceil(used - avail));
                 this._trackSliceKey = '';
                 this._rebuildTrackSlices(miStart, miEnd);
+            } else if (ctx.playable?.length && slice) {
+                const slack = avail - used;
+                const nextIdx = slice.start + sliceCount;
+                if (slack >= LANE_BASE_H && nextIdx < ctx.playable.length) {
+                    const nh = this._laneHeightForTrack(
+                        ctx.playable[nextIdx],
+                        ctx,
+                        miStart,
+                        miEnd,
+                    );
+                    const gap = sliceCount > 0 ? LANE_ROW_GAP : 0;
+                    if (slack + LANE_PACK_FUDGE >= nh + gap) {
+                        this._trackSliceKey = '';
+                        this._rebuildTrackSlices(miStart, miEnd);
+                    }
+                }
             }
             const h = this._laneAreaBudgetPx();
             const key = `${miStart}|${miEnd}|${h}|${this.pxPerMs.toFixed(5)}`;
@@ -871,6 +900,43 @@ export class LiveJianpuPanel {
         this._pianoMetrics = typeof fn === 'function' ? fn : null;
     }
 
+    /** 钢琴收起/展开或视口高度变化后，重算可展示轨高与分页 */
+    refitViewport() {
+        if (!this.shouldShowTracks() || !this._scoreCtx) return;
+        this._invalidateLaneBudget();
+        requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+                if (!this._scoreCtx || !this.shouldShowTracks()) return;
+                this.renderCurrentPage();
+            });
+        });
+    }
+
+    _invalidateLaneBudget() {
+        this._lastAvailH = -1;
+        this._laneAvailPx = null;
+        this._trackSliceKey = '';
+    }
+
+    _ensureViewportObserver() {
+        const el = this.streamWrap || this.scrollEl || this.root;
+        if (!el || this._viewportObs) return;
+        const onResize = () => {
+            if (!this.shouldShowTracks() || !this._scoreCtx) return;
+            const h = el.clientHeight;
+            if (h < 8 || Math.abs(h - this._viewportObsH) < 2) return;
+            this._viewportObsH = h;
+            this._invalidateLaneBudget();
+            requestAnimationFrame(() => {
+                if (!this._scoreCtx || !this.shouldShowTracks()) return;
+                this.renderCurrentPage();
+            });
+        };
+        this._viewportObs = new ResizeObserver(() => onResize());
+        this._viewportObs.observe(el);
+        if (this.pagerBar) this._viewportObs.observe(this.pagerBar);
+    }
+
     onPlayTab() {
         const pane = document.getElementById('pane-play');
         return !!(pane && pane.classList.contains('active'));
@@ -880,28 +946,68 @@ export class LiveJianpuPanel {
         return document.documentElement.dataset.orient === 'landscape';
     }
 
-    shouldShow() {
+    shouldShowTracks() {
         return this.onPlayTab() && this.hasScore && this.isLandscape();
+    }
+
+    /** 横屏演奏页：无 MIDI 时也显示图例与演奏控件 */
+    shouldShowPanel() {
+        return this.onPlayTab() && this.isLandscape();
+    }
+
+    shouldShow() {
+        return this.shouldShowTracks();
     }
 
     syncPaneLayout() {
         const pane = document.getElementById('pane-play');
-        if (pane) pane.classList.toggle('has-accomp-score', this.shouldShow());
+        if (pane) pane.classList.toggle('has-accomp-score', this.shouldShowTracks());
         if (this._pianoMetrics && document.documentElement.dataset.orient === 'portrait') {
             this._pianoMetrics();
         }
     }
 
+    _mountPlayCtrls() {
+        const host = document.querySelector('.play-ctrls-host');
+        if (!host) return;
+        const playBar = document.querySelector('#pane-play > .play-bar.bottom');
+        if (!this.isLandscape() && playBar) {
+            if (host.parentElement !== playBar) playBar.appendChild(host);
+            return;
+        }
+        const dock = this.pagerBar;
+        if (this.shouldShowPanel() && dock) {
+            if (host.parentElement !== dock) dock.insertBefore(host, dock.firstChild);
+        } else if (playBar) {
+            if (host.parentElement !== playBar) playBar.appendChild(host);
+        }
+    }
+
     syncVisible() {
         if (!this.root) return;
-        const show = this.shouldShow();
-        this.root.classList.toggle('hidden', !show);
-        this.root.setAttribute('aria-hidden', show ? 'false' : 'true');
+        const showPanel = this.shouldShowPanel();
+        const showTracks = this.shouldShowTracks();
+        this.root.classList.toggle('hidden', !showTracks);
+        this.root.setAttribute('aria-hidden', showTracks ? 'false' : 'true');
+        this.root.classList.remove('jp-guide-only');
+        if (this.pagerBar) {
+            this.pagerBar.classList.toggle('hidden', !showPanel);
+            this.pagerBar.setAttribute('aria-hidden', showPanel ? 'false' : 'true');
+        }
+        if (this.streamWrap) {
+            this.streamWrap.classList.toggle('hidden', !showTracks);
+        }
+        if (!this.isLandscape()) {
+            const pane = document.getElementById('pane-play');
+            pane?.classList.remove('piano-collapsed');
+        }
         this.syncPaneLayout();
-        if (!show && this._pianoMetrics && !this.isLandscape()) {
+        this._mountPlayCtrls();
+        if (showPanel) this._updatePagerUi();
+        if (!showPanel && this._pianoMetrics && !this.isLandscape()) {
             this._pianoMetrics();
         }
-        if (show && this.hasScore && this._scoreCtx) {
+        if (showTracks && this.hasScore && this._scoreCtx) {
             requestAnimationFrame(() => {
                 this._lastAvailH = -1;
                 this.renderCurrentPage();
