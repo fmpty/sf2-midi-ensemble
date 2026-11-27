@@ -222,12 +222,18 @@ html[data-orient="landscape"] #pane-play > .jp-pager-bar:not(.hidden) {
     flex: none;
     order: 2;
     margin-top: 0;
+    position: relative;
+    z-index: 4;
     width: 100%;
     box-sizing: border-box;
     border: 1px solid var(--line);
     border-bottom: none;
     border-radius: var(--radius) var(--radius) 0 0;
     background: linear-gradient(180deg, rgba(22, 30, 42, .96), rgba(18, 24, 34, .92));
+}
+/* 横屏未载入简谱：无底栏可撑高，帮助条+钢琴贴演奏区底部 */
+html[data-orient="landscape"] #pane-play:not(.has-accomp-score) > .jp-pager-bar:not(.hidden) {
+    margin-top: auto;
 }
 html[data-orient="landscape"] #pane-play.piano-collapsed > .jp-pager-bar:not(.hidden) {
     border-bottom: 1px solid var(--line);
@@ -387,6 +393,8 @@ html[data-orient="portrait"] #live-jianpu {
     flex: 1 1 0;
     min-height: 0;
     overflow: hidden;
+    position: relative;
+    isolation: isolate;
 }
 .jp-pager-bar {
     flex: none;
@@ -1191,13 +1199,21 @@ html[data-orient="portrait"] #live-jianpu {
     flex: 1 1 auto;
     height: auto;
     min-height: 4rem;
+    max-height: 100%;
     position: relative;
+    overflow: hidden;
 }
 .live-jianpu-pages {
     flex: 1 1 0;
     min-height: 0;
     height: 100%;
+    max-height: 100%;
     position: relative;
+    overflow: hidden;
+}
+html[data-orient="landscape"] .live-jianpu .jp-lanes .jp-lane {
+    content-visibility: visible;
+    contain-intrinsic-size: none;
 }
 .jp-page {
     display: none;

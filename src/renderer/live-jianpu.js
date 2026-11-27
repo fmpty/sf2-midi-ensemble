@@ -33,8 +33,9 @@ const LANE_STACK_STEP = JIANPU_COLOR_MODE ? 11 : 18;
 const LANE_ACC_HEADROOM = 0;
 /** 相邻轨分隔线占高（px），与 CSS 轨间 2px 线一致 */
 const LANE_ROW_GAP = 2;
-/** 轨高分页余量（px），抵消取整与描边误差 */
-const LANE_PACK_FUDGE = 6;
+/** 轨高分页余量（px），预算扣除；打包时不额外放宽，避免塞满后溢出 */
+const LANE_PACK_FUDGE = 8;
+const LANE_OVERFLOW_SLOP = 2;
 const DENSE_CHORD_N = 3;
 const DENSE_MEASURE_N = 14;
 /** 小节内相邻事件最小水平间距（px） */
@@ -562,7 +563,7 @@ export class LiveJianpuPanel {
         /** @type {{ start: number, count: number }[]} */
         this._trackSlices = [];
         this._lastAvailH = -1;
-        this._trackSliceKey = '';
+        this._trackSlicePlanKey = '';
         this._laneAvailPx = null;
         this._sliceRefitDepth = 0;
         this._notesPrepGen = 0;
@@ -679,10 +680,11 @@ export class LiveJianpuPanel {
         if (!ctx?.playable?.length) {
             this._trackSlices = [];
             this._trackPageCount = 1;
-            this._trackSliceKey = '';
+            this._trackSlicePlanKey = '';
             return;
         }
-        const available = this._laneAreaBudgetPx();
+        const raw = this._laneAreaBudgetPx();
+        const available = Math.max(LANE_BASE_H, raw - LANE_PACK_FUDGE);
         const slices = [];
         let i = 0;
         while (i < ctx.playable.length) {
@@ -692,7 +694,7 @@ export class LiveJianpuPanel {
                 const h = this._laneHeightForTrack(ctx.playable[i + count], ctx, miStart, miEnd);
                 const gap = count > 0 ? LANE_ROW_GAP : 0;
                 const need = count === 0 ? h : used + gap + h;
-                if (count > 0 && need > available + LANE_PACK_FUDGE) break;
+                if (count > 0 && need > available) break;
                 used = need;
                 count++;
             }
@@ -709,28 +711,54 @@ export class LiveJianpuPanel {
     }
 
     _rebuildTrackSlicesIfNeeded(miStart, miEnd) {
-        const h = this._laneAreaBudgetPx();
-        const key = `${miStart}|${miEnd}|${h}|${this.pxPerMs.toFixed(5)}`;
-        if (this._trackSlices.length && this._trackSliceKey === key) return;
-        this._trackSliceKey = key;
+        const planKey = `${miStart}|${miEnd}|${this.pxPerMs.toFixed(5)}`;
+        if (this._trackSlicePlanKey === planKey && this._trackSlices.length) return;
+        this._trackSlicePlanKey = planKey;
         this._rebuildTrackSlices(miStart, miEnd);
+    }
+
+    /** 当前轨页内按视口高度实际绘制条数（不改变轨页起始轨号） */
+    _countVisibleTracksInSlice(slice, miStart, miEnd) {
+        if (!slice?.count || !this._scoreCtx?.playable?.length) return 0;
+        const ctx = this._scoreCtx;
+        const available = Math.max(
+            LANE_BASE_H,
+            this._laneAreaBudgetPx() - LANE_PACK_FUDGE,
+        );
+        let used = 0;
+        let count = 0;
+        const max = Math.min(slice.count, MAX_TRACKS_PER_PAGE);
+        for (let k = 0; k < max; k++) {
+            const t = ctx.playable[slice.start + k];
+            if (!t) break;
+            const h = this._laneHeightForTrack(t, ctx, miStart, miEnd);
+            const gap = count > 0 ? LANE_ROW_GAP : 0;
+            const need = count === 0 ? h : used + gap + h;
+            if (count > 0 && need > available) break;
+            used = need;
+            count++;
+        }
+        return Math.max(1, Math.min(count || 1, slice.count));
     }
 
     _onPageNav(action) {
         if (!this._scoreCtx || this._scoreCtx.gen !== this._loadGen) return;
+        const timeNav =
+            action === 'time-prev' || action === 'time-next';
         if (action === 'time-prev' && this._timePage > 0) {
             this._timePage--;
-            this.renderCurrentPage({ measureWindowChanged: true });
         } else if (action === 'time-next' && this._timePage < this._timePageCount - 1) {
             this._timePage++;
-            this.renderCurrentPage({ measureWindowChanged: true });
         } else if (action === 'track-prev' && this._trackPage > 0) {
             this._trackPage--;
-            this.renderCurrentPage({ measureWindowChanged: false });
         } else if (action === 'track-next' && this._trackPage < this._trackPageCount - 1) {
             this._trackPage++;
-            this.renderCurrentPage({ measureWindowChanged: false });
+        } else {
+            return;
         }
+        this._invalidateLaneBudget();
+        if (timeNav) this._invalidateTrackSlicePlan();
+        this.renderCurrentPage();
     }
 
     _updatePagerUi() {
@@ -755,12 +783,7 @@ export class LiveJianpuPanel {
         this.pagerBar.querySelector('.jp-pager-time')?.classList.toggle('hidden', hideTime);
     }
 
-    /**
-     * @param {{ measureWindowChanged?: boolean }} [opts]
-     * measureWindowChanged：时间翻页为 true（须重算轨分页与 refit）；仅轨翻页为 false。
-     */
-    renderCurrentPage(opts = {}) {
-        const measureWindowChanged = opts.measureWindowChanged !== false;
+    renderCurrentPage() {
         const ctx = this._scoreCtx;
         if (!ctx || ctx.gen !== this._loadGen || !this.lanesHost) return;
 
@@ -774,23 +797,22 @@ export class LiveJianpuPanel {
 
         const countBefore = this._trackSlices[this._trackPage]?.count ?? 0;
         const pagesBefore = this._trackPageCount;
-        if (measureWindowChanged || !this._trackSlices.length) {
-            this._rebuildTrackSlicesIfNeeded(miStart, miEnd);
-        }
+        this._rebuildTrackSlicesIfNeeded(miStart, miEnd);
         const slice = this._trackSlices[this._trackPage];
         if (!slice && ctx.playable.length) {
-            this._trackSliceKey = '';
+            this._invalidateTrackSlicePlan();
             this._rebuildTrackSlices(miStart, miEnd);
         }
         const trkSlice = this._trackSlices[this._trackPage] || {
             start: 0,
             count: Math.min(TRACKS_PER_VIEW_FALLBACK, ctx.playable.length),
         };
+        const visibleCount = this._countVisibleTracksInSlice(trkSlice, miStart, miEnd);
 
         this.laneEls.clear();
         this.lanesHost.innerHTML = '';
 
-        const tracks = ctx.playable.slice(trkSlice.start, trkSlice.start + trkSlice.count);
+        const tracks = ctx.playable.slice(trkSlice.start, trkSlice.start + visibleCount);
 
         for (const t of tracks) {
             const notes = notesForTrack(ctx, t.id);
@@ -842,9 +864,7 @@ export class LiveJianpuPanel {
         this._updatePagerUi();
         this._playheadPx = -1;
         this.setPlayheadMs(this._lastPlayheadMs, { autoPage: false });
-        if (measureWindowChanged) {
-            this._scheduleTrackSliceRefit(miStart, miEnd, countBefore, pagesBefore);
-        }
+        this._scheduleTrackSliceRefit(miStart, miEnd, countBefore, pagesBefore);
     }
 
     _scheduleTrackSliceRefit(miStart, miEnd, countBefore, pagesBefore) {
@@ -852,46 +872,20 @@ export class LiveJianpuPanel {
         requestAnimationFrame(() => {
             const ctx = this._scoreCtx;
             if (!ctx || ctx.gen !== this._loadGen || !this.lanesHost) return;
-            this._laneAvailPx = null;
             const avail = this._availableLaneHeightPx();
             const used = this._measureLanesUsedPx();
-            const slice = this._trackSlices[this._trackPage];
-            const sliceCount = slice?.count ?? 0;
-            if (used > avail + LANE_PACK_FUDGE && sliceCount > 1) {
-                this._laneAvailPx = Math.max(LANE_BASE_H, avail - Math.ceil(used - avail));
-                this._trackSliceKey = '';
-                this._rebuildTrackSlices(miStart, miEnd);
-            } else if (ctx.playable?.length && slice) {
-                const slack = avail - used;
-                const nextIdx = slice.start + sliceCount;
-                if (slack >= LANE_BASE_H && nextIdx < ctx.playable.length) {
-                    const nh = this._laneHeightForTrack(
-                        ctx.playable[nextIdx],
-                        ctx,
-                        miStart,
-                        miEnd,
-                    );
-                    const gap = sliceCount > 0 ? LANE_ROW_GAP : 0;
-                    if (slack + LANE_PACK_FUDGE >= nh + gap) {
-                        this._trackSliceKey = '';
-                        this._rebuildTrackSlices(miStart, miEnd);
-                    }
-                }
-            }
-            const h = this._laneAreaBudgetPx();
-            const key = `${miStart}|${miEnd}|${h}|${this.pxPerMs.toFixed(5)}`;
-            if (key === this._trackSliceKey) return;
-            this._trackSliceKey = '';
-            this._rebuildTrackSlices(miStart, miEnd);
-            const countAfter = this._trackSlices[this._trackPage]?.count ?? 0;
-            const pagesAfter = this._trackPageCount;
-            if (countAfter !== countBefore || pagesAfter !== pagesBefore) {
-                this._sliceRefitDepth += 1;
-                try {
-                    this.renderCurrentPage();
-                } finally {
-                    this._sliceRefitDepth -= 1;
-                }
+            const over = used - avail;
+            if (over <= LANE_OVERFLOW_SLOP) return;
+
+            this._laneAvailPx = Math.max(
+                LANE_BASE_H,
+                Math.floor(avail - over - LANE_PACK_FUDGE),
+            );
+            this._sliceRefitDepth += 1;
+            try {
+                this.renderCurrentPage();
+            } finally {
+                this._sliceRefitDepth -= 1;
             }
         });
     }
@@ -915,7 +909,10 @@ export class LiveJianpuPanel {
     _invalidateLaneBudget() {
         this._lastAvailH = -1;
         this._laneAvailPx = null;
-        this._trackSliceKey = '';
+    }
+
+    _invalidateTrackSlicePlan() {
+        this._trackSlicePlanKey = '';
     }
 
     _ensureViewportObserver() {
@@ -934,7 +931,6 @@ export class LiveJianpuPanel {
         };
         this._viewportObs = new ResizeObserver(() => onResize());
         this._viewportObs.observe(el);
-        if (this.pagerBar) this._viewportObs.observe(this.pagerBar);
     }
 
     onPlayTab() {
@@ -1093,7 +1089,7 @@ export class LiveJianpuPanel {
         this._trackPage = 0;
         this._timePage = 0;
         this._lastPlayheadMs = 0;
-        this._trackSliceKey = '';
+        this._trackSlicePlanKey = '';
         this._laneAvailPx = null;
         this._sliceRefitDepth = 0;
 
@@ -1161,7 +1157,7 @@ export class LiveJianpuPanel {
             this._trackPage = 0;
             this._timePage = 0;
             this._lastPlayheadMs = 0;
-            this._trackSliceKey = '';
+            this._trackSlicePlanKey = '';
             this._laneAvailPx = null;
             this._sliceRefitDepth = 0;
             this.durationMs = dur;
@@ -1221,7 +1217,7 @@ export class LiveJianpuPanel {
         if (playable.length) {
             this.setPracticeTitle(`简谱 ${playable.length} 轨`);
         }
-        this._trackSliceKey = '';
+        this._invalidateTrackSlicePlan();
         this._updatePagerUi();
         this.renderCurrentPage();
         this.setPlayheadMs(cursor, { autoPage: false });
