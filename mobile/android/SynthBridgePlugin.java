@@ -154,6 +154,16 @@ public class SynthBridgePlugin extends Plugin {
         return instance != null;
     }
 
+    /** JS setRoutes 未到之前也给默认通道 1，避免原生直出声被 routes 表挡住 */
+    public static void ensureDefaultRoute(String deviceId) {
+        if (instance == null || deviceId == null || deviceId.isEmpty()) return;
+        if (instance.routes.containsKey(deviceId)) return;
+        Route r = new Route();
+        r.channel = 0;
+        r.velocityGain = 1f;
+        instance.routes.put(deviceId, r);
+    }
+
     /** MIDI 插件直连接口：设备 MIDI 数据不经过 WebView，直接在这里发声 */
     public static boolean deliver(String deviceId, byte[] msg, int offset, int count) {
         if (instance == null || !libOk || !instance.bankLoaded) return false;

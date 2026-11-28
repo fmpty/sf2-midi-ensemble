@@ -47,6 +47,7 @@
       "assets/**",
       "package.json"
     ],
+    "npmRebuild": false,
     "asar": true,
     "asarUnpack": [
       "node_modules/@julusian/midi/**",

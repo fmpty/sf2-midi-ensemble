@@ -29,7 +29,11 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.os.SystemClock;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 
 import org.json.JSONObject;
 
@@ -44,6 +48,7 @@ import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -83,11 +88,16 @@ public class MidiBridgePlugin extends Plugin {
     private static final UUID CLIENT_CONFIG = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final long SCAN_MS = 8000L;
     private static final String LAYER_LOG = "MidiBridgeLayer";
+    private static MidiBridgePlugin activeInstance;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private static void layerLog(String layer, String msg) {
         Log.i(LAYER_LOG, "[MIDI scan][" + layer + "] " + msg);
+    }
+
+    public static MidiBridgePlugin getInstance() {
+        return activeInstance;
     }
     private MidiManager midiManager;
     private final Map<String, MidiDevice> opened = new LinkedHashMap<>();
@@ -112,10 +122,33 @@ public class MidiBridgePlugin extends Plugin {
     private final Set<String> gattPending = new HashSet<>();
     private final Map<String, Integer> gattRetry = new LinkedHashMap<>();
     private final Set<String> systemOpenTried = new HashSet<>();
+    /** ACL 已连上的 MAC（部分 ROM 的 GATT 状态不准，靠广播 + isConnected 补全） */
+    private final Set<String> aclConnectedMacs = new HashSet<>();
+    private final Map<String, Long> linkedOpenAttemptAt = new HashMap<>();
+    private static final long LINKED_OPEN_THROTTLE_MS = 2500L;
+    private final Map<String, Integer> midiRxCount = new HashMap<>();
+    private final Map<String, Integer> gattWatchdogGen = new HashMap<>();
+    /** 系统 MIDI 口无数据时改用 GATT，勿再被 openAll 抢回 3# 口 */
+    private final Set<String> gattOnlyMacs = new HashSet<>();
+    private static final long GATT_NO_RX_WATCHDOG_MS = 2200L;
+    private long lastMidiLogMs;
+    private static final long RETRY_PASS_MIN_MS = 1500L;
+    private long lastRetryPassMs;
+    private boolean retryPassPending;
+    private final Map<String, Long> gattEnsureAt = new HashMap<>();
+    private static final long GATT_ENSURE_MIN_MS = 3000L;
+    private long lastDiagLogMs;
+    /** 联想 MIDI21 等：音符走 BT HID Keyboard，不经 MidiManager 口 */
+    private final Set<String> hidLinkedMacs = new HashSet<>();
+    private long lastHidLogMs;
+    private long lastHidEmitMs;
+    private long lastEmitDevicesMs;
+    private int lastEmitDevicesCount = -1;
 
     @Override
     public void load() {
-        layerLog("L2-SYS", "MidiBridgePlugin load layer-v2");
+        activeInstance = this;
+        layerLog("L2-SYS", "MidiBridgePlugin load layer-v3-openfix");
         Context ctx = getContext();
         if (ctx == null || !ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_MIDI)) {
             layerLog("L2-SYS", "load abort no MIDI feature");
@@ -126,6 +159,247 @@ public class MidiBridgePlugin extends Plugin {
             midiManager.registerDeviceCallback(deviceCallback, mainHandler);
         }
         registerBluetoothStateReceiver(ctx);
+        mainHandler.postDelayed(this::seedAclConnectedFromBonded, 300);
+        mainHandler.postDelayed(this::scanHidMidiControllers, 500);
+    }
+
+    /** Activity 在 onResume 调用：已连接的 HID MIDI 手柄出现在列表且视为 portOpen */
+    public void scanHidMidiControllers() {
+        Set<String> seen = new HashSet<>();
+        int[] ids = InputDevice.getDeviceIds();
+        for (int id : ids) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d == null || !isLikelyMidiHid(d)) continue;
+            String mac = macFromHidDevice(d);
+            if (mac.isEmpty()) continue;
+            seen.add(mac.toUpperCase(Locale.US));
+            ensureHidMeta(mac, d.getName());
+        }
+        hidLinkedMacs.retainAll(seen);
+        hidLinkedMacs.addAll(seen);
+        if (!seen.isEmpty()) {
+            layerLog("L3-hid", "scan linked=" + seen);
+            emitDevices();
+        }
+    }
+
+    private static boolean isLikelyMidiHid(InputDevice d) {
+        if (d == null) return false;
+        String n = d.getName();
+        if (n == null) return false;
+        String lower = n.toLowerCase(Locale.US);
+        if (!lower.contains("midi")) return false;
+        int src = d.getSources();
+        return (src & InputDevice.SOURCE_KEYBOARD) != 0
+                || (src & InputDevice.SOURCE_JOYSTICK) != 0
+                || (src & InputDevice.SOURCE_GAMEPAD) != 0;
+    }
+
+    private InputDevice findPrimaryMidiHidInputDevice() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (isLikelyMidiHid(d)) return d;
+        }
+        return null;
+    }
+
+    private String macFromHidDevice(InputDevice d) {
+        if (d == null) return "";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            String mac = hidMacFromInputDeviceApis(d);
+            if (!mac.isEmpty()) return mac;
+        }
+        return macFromHidDeviceNameHint(d.getName());
+    }
+
+    private static String hidMacFromInputDeviceApis(InputDevice d) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return "";
+        try {
+            java.lang.reflect.Method uniqueId = InputDevice.class.getMethod("getUniqueId");
+            Object uid = uniqueId.invoke(d);
+            if (uid instanceof String && ((String) uid).contains(":")) {
+                return macFromAddr((String) uid);
+            }
+        } catch (Exception ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                java.lang.reflect.Method btAddr = InputDevice.class.getMethod("getBluetoothAddress");
+                Object addr = btAddr.invoke(d);
+                if (addr instanceof String && ((String) addr).contains(":")) {
+                    return macFromAddr((String) addr);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return "";
+    }
+
+    /** API 28 等无 UniqueId 时：用输入设备名匹配已配对 MIDI 手柄 */
+    private String macFromHidDeviceNameHint(String deviceName) {
+        if (deviceName == null || !hasBluetoothPermission()) return "";
+        String stem = deviceName.replaceAll("(?i)\\s+(keyboard|consumer control).*$", "").trim();
+        if (stem.isEmpty()) return "";
+        Context ctx = getContext();
+        if (ctx == null) return "";
+        BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
+        if (bm == null || bm.getAdapter() == null) return "";
+        try {
+            Set<BluetoothDevice> bonded = bm.getAdapter().getBondedDevices();
+            if (bonded == null) return "";
+            for (BluetoothDevice dev : bonded) {
+                String n = safeDeviceName(dev);
+                if (n != null && n.equalsIgnoreCase(stem)) return macFromAddr(dev.getAddress());
+            }
+        } catch (SecurityException ignored) {
+        }
+        return "";
+    }
+
+    private void ensureHidMeta(String macNorm, String deviceName) {
+        String bt = btKeyFromMacNorm(macNorm);
+        if (bt == null) return;
+        hidLinkedMacs.add(macNorm.toUpperCase(Locale.US));
+        if (!meta.containsKey(bt)) {
+            JSObject obj = new JSObject();
+            obj.put("id", bt);
+            obj.put("name", deviceName != null ? deviceName : "MIDI HID");
+            obj.put("manufacturer", "");
+            obj.put("type", "bluetooth");
+            obj.put("hid", true);
+            putMac(obj, macNorm);
+            obj.put("connected", true);
+            meta.put(bt, obj);
+        }
+    }
+
+    private static InputDevice inputDeviceForKeyEvent(KeyEvent event) {
+        if (event == null) return null;
+        InputDevice d = event.getDevice();
+        if (d != null) return d;
+        int id = event.getDeviceId();
+        if (id >= 0) return InputDevice.getDevice(id);
+        return null;
+    }
+
+    private String primaryHidLinkedMac() {
+        if (hidLinkedMacs.isEmpty()) return "";
+        return hidLinkedMacs.iterator().next();
+    }
+
+    private static boolean isExternalKeyboardSource(int source) {
+        return (source & InputDevice.SOURCE_KEYBOARD) != 0
+                && (source & InputDevice.SOURCE_DPAD) == 0;
+    }
+
+    public boolean handleHostKeyEvent(KeyEvent event) {
+        if (event == null) return false;
+        InputDevice d = inputDeviceForKeyEvent(event);
+        boolean midiHid = isLikelyMidiHid(d);
+        if (!midiHid && d != null && d.isExternal() && !hidLinkedMacs.isEmpty()
+                && isExternalKeyboardSource(event.getSource())) {
+            String n = d.getName();
+            midiHid = n != null && n.toLowerCase(Locale.US).contains("midi");
+        }
+        if (!midiHid && hidLinkedMacs.size() == 1 && isExternalKeyboardSource(event.getSource())) {
+            InputDevice midiDev = findPrimaryMidiHidInputDevice();
+            if (midiDev != null) {
+                d = midiDev;
+                midiHid = true;
+            }
+        }
+        if (!midiHid) {
+            if (!hidLinkedMacs.isEmpty() && isExternalKeyboardSource(event.getSource())) {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastHidLogMs > 900L) {
+                    lastHidLogMs = now;
+                    layerLog("L3-hid", "key ignored code=" + event.getKeyCode()
+                            + " scan=" + event.getScanCode() + " devId=" + event.getDeviceId()
+                            + " dev=" + (d != null ? d.getName() : "null"));
+                }
+            }
+            return false;
+        }
+        String mac = d != null ? macFromHidDevice(d) : "";
+        if (mac.isEmpty()) mac = primaryHidLinkedMac();
+        if (mac.isEmpty()) return false;
+        ensureHidMeta(mac, d != null ? d.getName() : "MIDI21");
+        int note = keyEventToMidiNote(event);
+        if (note < 0 || note > 127) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastHidLogMs > 1200L) {
+                lastHidLogMs = now;
+                layerLog("L3-hid", "unmapped keyCode=" + event.getKeyCode()
+                        + " scan=" + event.getScanCode() + " action=" + event.getAction());
+            }
+            return false;
+        }
+        String bt = btKeyFromMacNorm(mac);
+        if (bt == null) return false;
+        int action = event.getAction();
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
+        byte[] msg = new byte[3];
+        if (action == KeyEvent.ACTION_DOWN) {
+            msg[0] = (byte) 0x90;
+            msg[1] = (byte) note;
+            msg[2] = (byte) 100;
+        } else {
+            msg[0] = (byte) 0x80;
+            msg[1] = (byte) note;
+            msg[2] = 0;
+        }
+        layerLog("L3-hid", "rx mac=" + mac + " note=" + note
+                + " down=" + (action == KeyEvent.ACTION_DOWN));
+        dispatchMidi(bt, msg, 0, msg.length);
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastHidEmitMs > 1500L) {
+            lastHidEmitMs = now;
+            emitDevices();
+        }
+        return true;
+    }
+
+    public boolean handleHostMotionEvent(MotionEvent event) {
+        if (event == null || (event.getSource() & InputDevice.SOURCE_JOYSTICK) == 0) return false;
+        InputDevice d = event.getDevice();
+        if (!isLikelyMidiHid(d)) return false;
+        float axis = event.getAxisValue(MotionEvent.AXIS_X);
+        int note = Math.round(axis);
+        if (note < 0 || note > 127) return false;
+        String mac = macFromHidDevice(d);
+        if (mac.isEmpty()) return false;
+        ensureHidMeta(mac, d.getName());
+        String bt = btKeyFromMacNorm(mac);
+        if (bt == null) return false;
+        byte[] msg = new byte[]{(byte) 0x90, (byte) note, (byte) 100};
+        dispatchMidi(bt, msg, 0, msg.length);
+        return true;
+    }
+
+    /** 常见 HID MIDI：scanCode=音符；部分设备用 keyCode；否则 QWERTY 行映射 */
+    private static int keyEventToMidiNote(KeyEvent e) {
+        int scan = e.getScanCode();
+        if (scan >= 21 && scan <= 108) return scan;
+        int code = e.getKeyCode();
+        if (code >= 21 && code <= 108) return code;
+        if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z) {
+            int[] piano = {21, 23, 24, 26, 28, 29, 31, 33, 35, 36, 38, 40, 41, 43, 45,
+                    47, 48, 50, 52, 53, 55, 57, 59, 60, 62, 64};
+            int idx = code - KeyEvent.KEYCODE_A;
+            if (idx >= 0 && idx < piano.length) return piano[idx];
+        }
+        if (code >= KeyEvent.KEYCODE_1 && code <= KeyEvent.KEYCODE_9) {
+            return 60 + (code - KeyEvent.KEYCODE_1);
+        }
+        if (code == KeyEvent.KEYCODE_0) return 69;
+        if (code >= KeyEvent.KEYCODE_NUMPAD_0 && code <= KeyEvent.KEYCODE_NUMPAD_9) {
+            int off = code == KeyEvent.KEYCODE_NUMPAD_0 ? 9 : (code - KeyEvent.KEYCODE_NUMPAD_1);
+            return 48 + off;
+        }
+        if (code >= KeyEvent.KEYCODE_F1 && code <= KeyEvent.KEYCODE_F12) {
+            return 36 + (code - KeyEvent.KEYCODE_F1);
+        }
+        return -1;
     }
 
     private void registerBluetoothStateReceiver(Context ctx) {
@@ -170,6 +444,7 @@ public class MidiBridgePlugin extends Plugin {
                         if (dev != null && dev.getAddress() != null) {
                             String a = dev.getAddress();
                             layerLog("L1-BT", "ACL_CONNECTED mac=" + macFromAddr(a));
+                            rememberAclConnected(a);
                             bleFound.remove(a);
                             bleFound.remove(macFromAddr(a));
                         }
@@ -255,6 +530,7 @@ public class MidiBridgePlugin extends Plugin {
     private void handleBluetoothDisconnected(String addr) {
         if (addr == null || addr.isEmpty()) return;
         String norm = macFromAddr(addr);
+        forgetAclConnected(addr);
         String btKey = btKeyFromAddr(addr);
         if (btKey != null) closeDevice(btKey, "ACL");
         for (String key : new ArrayList<>(meta.keySet())) {
@@ -362,6 +638,10 @@ public class MidiBridgePlugin extends Plugin {
             if (m == null) continue;
             String id = m.optString("id", "");
             boolean live = opened.containsKey(id) || gattLive.contains(id);
+            if (m.optBoolean("hid", false)) {
+                String hmac = m.optString("mac", "").toUpperCase(Locale.US);
+                if (!hmac.isEmpty() && hidLinkedMacs.contains(hmac)) live = true;
+            }
             m.put("connected", live);
             if (!live && !id.startsWith("bt#")) {
                 String mac = m.optString("mac", "").toUpperCase(Locale.US);
@@ -370,8 +650,12 @@ public class MidiBridgePlugin extends Plugin {
                 }
             }
         }
-        layerLog("L2-SYS", "sync systemMidi=" + (infos == null ? 0 : infos.length)
-                + " activeMacs=" + activeMacs.size() + " opened=" + opened.size() + " opening=" + opening.size());
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastDiagLogMs > 2000L) {
+            lastDiagLogMs = now;
+            layerLog("L2-SYS", "sync systemMidi=" + (infos == null ? 0 : infos.length)
+                    + " activeMacs=" + activeMacs.size() + " opened=" + opened.size() + " opening=" + opening.size());
+        }
     }
 
     /**
@@ -452,8 +736,31 @@ public class MidiBridgePlugin extends Plugin {
         return !isGenericMidiPlaceholder(name);
     }
 
-    /** 同 MAC 已有成功打开的端口时，勿再 open 第二个口 */
-    private boolean hasOpenPortForMac(String macNorm) {
+    private static String btKeyFromMacNorm(String macNorm) {
+        if (macNorm == null || macNorm.isEmpty()) return null;
+        return "bt#" + macNorm.replace(":", "").toUpperCase(Locale.US);
+    }
+
+    /** 已打开的只有 bt# 口、尚无系统 type# 口（平板常需后者才能收 MIDI） */
+    private String btOnlyOpenedKeyForMac(String macNorm) {
+        if (macNorm == null || macNorm.isEmpty()) return null;
+        String btKey = btKeyFromMacNorm(macNorm);
+        if (btKey == null) return null;
+        boolean btLive = opened.containsKey(btKey) || gattLive.contains(btKey);
+        if (!btLive) return null;
+        for (String k : new ArrayList<>(opened.keySet())) {
+            if (k.startsWith("bt#")) continue;
+            JSObject m = meta.get(k);
+            if (m != null && macNorm.equalsIgnoreCase(m.optString("mac", ""))) return null;
+        }
+        for (String k : gattLive) {
+            if (!k.startsWith("bt#") || k.equals(btKey)) continue;
+        }
+        return btKey;
+    }
+
+    /** 系统/GATT MIDI 口已打开（不含 HID） */
+    private boolean hasRealMidiPortForMac(String macNorm) {
         if (macNorm == null || macNorm.isEmpty()) return false;
         for (JSObject m : new ArrayList<>(meta.values())) {
             if (!macNorm.equalsIgnoreCase(m.optString("mac", ""))) continue;
@@ -461,6 +768,24 @@ public class MidiBridgePlugin extends Plugin {
             if (opened.containsKey(id) || gattLive.contains(id)) return true;
         }
         return false;
+    }
+
+    /** 同 MAC 已有可收 MIDI 的系统/GATT 口（不含 HID，避免误判 READY 并跳过 openDevice） */
+    private boolean hasOpenPortForMac(String macNorm) {
+        return hasRealMidiPortForMac(macNorm);
+    }
+
+    /** Web / Synth 路由表统一用 bt#MAC；系统口 key 为 3#n */
+    private String deliverRouteId(String key) {
+        if (key == null) return "";
+        if (key.startsWith("bt#")) return key;
+        JSObject row = meta.get(key);
+        if (row != null) {
+            String mac = row.optString("mac", "");
+            String bt = btKeyFromMacNorm(mac);
+            if (bt != null) return bt;
+        }
+        return key;
     }
 
     /** 系统换新 type# id（3#95→3#96）时清掉同 MAC 未 opened 的旧 meta，避免 hasOpenPort 挡死 */
@@ -473,6 +798,7 @@ public class MidiBridgePlugin extends Plugin {
             JSObject m = meta.get(k);
             if (m == null) continue;
             if (!macNorm.equalsIgnoreCase(m.optString("mac", ""))) continue;
+            if (m.optBoolean("hid", false) || hidLinkedMacs.contains(macNorm.toUpperCase(Locale.US))) continue;
             closeDevice(k, "staleMetaSameMac");
         }
     }
@@ -493,8 +819,10 @@ public class MidiBridgePlugin extends Plugin {
     private static boolean preferDeviceMeta(JSObject a, JSObject b) {
         String idA = a.optString("id", "");
         String idB = b.optString("id", "");
-        if (idA.startsWith("bt#") && !idB.startsWith("bt#")) return true;
-        if (!idA.startsWith("bt#") && idB.startsWith("bt#")) return false;
+        if (!idA.startsWith("bt#") && idB.startsWith("bt#")) return true;
+        if (idA.startsWith("bt#") && !idB.startsWith("bt#")) return false;
+        if (a.optBoolean("hid", false) && !b.optBoolean("hid", false)) return false;
+        if (!a.optBoolean("hid", false) && b.optBoolean("hid", false)) return true;
         String na = a.optString("name", "");
         String nb = b.optString("name", "");
         if (isGenericMidiPlaceholder(nb) && !isGenericMidiPlaceholder(na)) return true;
@@ -534,14 +862,23 @@ public class MidiBridgePlugin extends Plugin {
                 return;
             }
             String mac = macFromMidiInfo(info);
+            if (!mac.isEmpty() && hidLinkedMacs.contains(mac.toUpperCase(Locale.US))) {
+                ensureHidMeta(mac, name != null ? name : "MIDI");
+            }
             if (!mac.isEmpty()) {
                 closeStaleMetaForMacExcept(mac, key);
-                if (hasOpenPortForMac(mac)) {
-                    layerLog("L3-open", "openInfo skip hasOpenPort mac=" + mac + " key=" + key);
-                    return;
+                if (hasRealMidiPortForMac(mac)) {
+                    String btOnly = btOnlyOpenedKeyForMac(mac);
+                    if (btOnly != null && !key.startsWith("bt#")) {
+                        layerLog("L3-open", "openInfo prefer system over bt-only mac=" + mac + " key=" + key);
+                        closeDevice(btOnly, "prefer-system-midi");
+                    } else {
+                        layerLog("L3-open", "openInfo skip hasOpenPort mac=" + mac + " key=" + key);
+                        return;
+                    }
                 }
             }
-            if (hasBtMetaForName(name)) {
+            if (hasBtMetaForName(name) && (mac.isEmpty() || btOnlyOpenedKeyForMac(mac) == null)) {
                 layerLog("L3-open", "openInfo skip hasBtMetaForName name=" + name);
                 return;
             }
@@ -596,6 +933,7 @@ public class MidiBridgePlugin extends Plugin {
 
     private void openBluetooth(BluetoothDevice dev, String addr) {
         if (midiManager == null) return;
+        String macNorm = macFromAddr(addr);
         final String key = "bt#" + addr.replace(":", "").toUpperCase(Locale.US);
         if (opened.containsKey(key) || gattLive.contains(key) || gattSessions.containsKey(key)
                 || gattPending.contains(key) || gattRetry.containsKey(key)) return;
@@ -628,21 +966,30 @@ public class MidiBridgePlugin extends Plugin {
                         scheduleGattFallback(key);
                         mainHandler.post(MidiBridgePlugin.this::emitDevices);
                     } else {
-                        layerLog("L3-open", "openBluetoothDevice null key=" + key + " close");
-                        closeDevice(key, "openBluetooth-null");
+                        layerLog("L3-open", "openBluetoothDevice null key=" + key + " → gatt");
+                        scheduleGattFallback(key);
+                        emitDevices();
                     }
                     return;
                 }
                 attachOutputPort(key, device);
             }, mainHandler);
         } catch (RuntimeException e) {
-            layerLog("L3-open", "openBluetooth exception key=" + key);
+            layerLog("L3-open", "openBluetooth exception key=" + key + " → gatt");
             opening.remove(key);
-            if (preferHarmonyGattWorkarounds() && meta.containsKey(key)) {
-                scheduleGattFallback(key);
-                mainHandler.post(MidiBridgePlugin.this::emitDevices);
+            if (preferHarmonyGattWorkarounds()) {
+                if (meta.containsKey(key)) {
+                    scheduleGattFallback(key);
+                    mainHandler.post(MidiBridgePlugin.this::emitDevices);
+                } else {
+                    closeDevice(key, "openBluetooth-exc");
+                }
             } else {
-                closeDevice(key, "openBluetooth-exc");
+                if (!meta.containsKey(key)) {
+                    meta.put(key, obj);
+                }
+                scheduleGattFallback(key);
+                emitDevices();
             }
         }
     }
@@ -723,22 +1070,67 @@ public class MidiBridgePlugin extends Plugin {
                 dispatchMidi(key, msg, offset, count);
             }
         });
+        scheduleGattIfNoSystemRx(key);
         mainHandler.post(MidiBridgePlugin.this::emitDevices);
     }
 
+    /**
+     * 联想等平板：手柄在系统里登记了 MIDI 口，但实际音符走 HID 或仅 GATT 特征；
+     * attach OK 后若仍无字节，关掉系统口改直连 BLE-MIDI 通知。
+     */
+    private void scheduleGattIfNoSystemRx(final String key) {
+        JSObject row = meta.get(key);
+        if (row == null || !"bluetooth".equals(row.optString("type", ""))) return;
+        if (gattLive.contains(key) || gattSessions.containsKey(key)) return;
+        final int gen = gattWatchdogGen.getOrDefault(key, 0) + 1;
+        gattWatchdogGen.put(key, gen);
+        mainHandler.postDelayed(() -> {
+            if (gattWatchdogGen.getOrDefault(key, 0) != gen) return;
+            if (gattLive.contains(key) || gattSessions.containsKey(key)) return;
+            if (midiRxCount.getOrDefault(key, 0) > 0) {
+                layerLog("L3-midi", "system port rx ok key=" + key + " n=" + midiRxCount.get(key));
+                return;
+            }
+            if (gattLive.contains(key) || gattSessions.containsKey(key)) return;
+            String mac = row != null ? row.optString("mac", "") : "";
+            layerLog("L3-port", "watchdog no system midi rx → try gatt mac=" + mac + " key=" + key);
+            scanHidMidiControllers();
+            startBleMidiFallback(key);
+            emitDevices();
+        }, GATT_NO_RX_WATCHDOG_MS);
+    }
+
     private void dispatchMidi(String key, byte[] msg, int offset, int count) {
-        boolean played = com.sf2ensemble.synth.SynthBridgePlugin.deliver(key, msg, offset, count);
+        int n = midiRxCount.getOrDefault(key, 0) + 1;
+        midiRxCount.put(key, n);
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastMidiLogMs > 800) {
+            lastMidiLogMs = now;
+            int b0 = count > 0 ? (msg[offset] & 0xff) : -1;
+            layerLog("L3-midi", "rx key=" + key + " n=" + n + " bytes=" + count + " b0=" + b0);
+        }
+        String routeId = deliverRouteId(key);
+        com.sf2ensemble.synth.SynthBridgePlugin.ensureDefaultRoute(routeId);
+        boolean played = com.sf2ensemble.synth.SynthBridgePlugin.deliver(routeId, msg, offset, count);
+        if (!played && !routeId.equals(key)) {
+            com.sf2ensemble.synth.SynthBridgePlugin.ensureDefaultRoute(key);
+            played = com.sf2ensemble.synth.SynthBridgePlugin.deliver(key, msg, offset, count);
+        }
         JSArray arr = new JSArray();
         int end = Math.min(msg.length, offset + count);
         for (int i = Math.max(0, offset); i < end; i++) arr.put(msg[i] & 0xff);
         JSObject payload = new JSObject();
-        payload.put("id", key);
+        payload.put("id", routeId);
+        if (!routeId.equals(key)) payload.put("nativeKey", key);
         payload.put("data", arr);
         payload.put("played", played);
         JSObject row = meta.get(key);
         if (row != null) {
             String mac = row.optString("mac", "");
             if (!mac.isEmpty()) payload.put("mac", mac);
+        }
+        if (!played && now - lastMidiLogMs < 50) {
+            layerLog("L3-midi", "deliver miss routeId=" + routeId + " key=" + key);
         }
         notifyListeners("midiMessage", payload);
     }
@@ -778,8 +1170,56 @@ public class MidiBridgePlugin extends Plugin {
         return null;
     }
 
+    /** gatt-only 路径：补 meta 并限流启动 GATT，避免 openAll 狂刷 log */
+    private void ensureGattForMacThrottled(String macNorm, String name, String preferredKey) {
+        if (macNorm == null || macNorm.isEmpty()) return;
+        String macU = macNorm.toUpperCase(Locale.US);
+        String key = preferredKey;
+        if (key == null || key.isEmpty()) {
+            MidiDeviceInfo info = findMidiInfoByMac(macNorm);
+            if (info != null) {
+                try {
+                    key = keyFor(info);
+                } catch (Exception ignored) {
+                    key = null;
+                }
+                if (name == null || name.isEmpty()) {
+                    String n = info.getProperties().getString(MidiDeviceInfo.PROPERTY_NAME);
+                    if (n != null) name = n;
+                }
+            }
+        }
+        if (key == null || key.isEmpty()) key = btKeyFromMacNorm(macNorm);
+        if (key == null) return;
+        if (gattLive.contains(key) || gattSessions.containsKey(key) || gattPending.contains(key)) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        Long last = gattEnsureAt.get(macU);
+        if (last != null && now - last < GATT_ENSURE_MIN_MS) return;
+        gattEnsureAt.put(macU, now);
+        if (!meta.containsKey(key)) {
+            JSObject obj = new JSObject();
+            obj.put("id", key);
+            obj.put("name", name != null ? name : "MIDI");
+            obj.put("manufacturer", "");
+            obj.put("type", "bluetooth");
+            putMac(obj, macNorm);
+            obj.put("connected", false);
+            meta.put(key, obj);
+        }
+        layerLog("L3-port", "ensureGatt mac=" + macNorm + " key=" + key);
+        startBleMidiFallback(key);
+    }
+
+    private void ensureGattForGattOnlyMacs() {
+        for (String macU : new ArrayList<>(gattOnlyMacs)) {
+            ensureGattForMacThrottled(macU, null, null);
+        }
+    }
+
     private void startBleMidiFallback(String key) {
-        if (opened.containsKey(key) || gattSessions.containsKey(key)) return;
+        if (gattLive.contains(key) || gattSessions.containsKey(key)) return;
         JSObject row = meta.get(key);
         if (row == null) {
             layerLog("L3-port", "gatt fallback no meta key=" + key);
@@ -793,7 +1233,7 @@ public class MidiBridgePlugin extends Plugin {
         }
         layerLog("L3-port", "gatt fallback start key=" + key);
         try {
-            int transport = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+            final int transport = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                     ? BluetoothDevice.TRANSPORT_AUTO
                     : BluetoothDevice.TRANSPORT_LE;
             BluetoothGatt gatt = dev.connectGatt(ctx, false, new BluetoothGattCallback() {
@@ -831,6 +1271,8 @@ public class MidiBridgePlugin extends Plugin {
         }
         if (newState == BluetoothProfile.STATE_DISCONNECTED) {
             boolean wasLive = gattLive.contains(key);
+            JSObject row = meta.get(key);
+            String mac = row != null ? row.optString("mac", "").toUpperCase(Locale.US) : "";
             layerLog("L3-port", "gatt disconnected key=" + key + " status=" + status);
             gattLive.remove(key);
             if (gattSessions.get(key) == g) gattSessions.remove(key);
@@ -838,7 +1280,6 @@ public class MidiBridgePlugin extends Plugin {
                 g.close();
             } catch (Exception ignored) {
             }
-            JSObject row = meta.get(key);
             if (row != null) row.put("connected", false);
             emitDevices();
             if (!wasLive && meta.containsKey(key)) {
@@ -849,6 +1290,7 @@ public class MidiBridgePlugin extends Plugin {
                     mainHandler.postDelayed(() -> startBleMidiFallback(key), 800);
                 } else {
                     gattRetry.remove(key);
+                    if (!mac.isEmpty()) gattOnlyMacs.remove(mac);
                 }
             }
         }
@@ -879,9 +1321,21 @@ public class MidiBridgePlugin extends Plugin {
         gattLive.add(key);
         gattRetry.remove(key);
         JSObject row = meta.get(key);
-        if (row != null) row.put("connected", true);
+        if (row != null) {
+            row.put("connected", true);
+            row.put("portOpen", true);
+        }
         layerLog("L3-port", "gatt notify on key=" + key);
         emitDevices();
+    }
+
+    private void closeSystemMidiPortsForMac(String macNorm) {
+        if (macNorm == null || macNorm.isEmpty()) return;
+        for (String k : new ArrayList<>(opened.keySet())) {
+            JSObject m = meta.get(k);
+            if (m == null || !macNorm.equalsIgnoreCase(m.optString("mac", ""))) continue;
+            if (!k.startsWith("bt#")) closeDevice(k, "gatt-prefer-close-system");
+        }
     }
 
     private void onBleMidiPacket(String key, byte[] data) {
@@ -1061,8 +1515,12 @@ public class MidiBridgePlugin extends Plugin {
             } catch (Exception ignored) {
             }
         }
-        layerLog("L3-list", "out=" + arr.length() + " opened=" + opened.keySet()
-                + " opening=" + opening + " meta=" + meta.size() + " rows=" + sb);
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastDiagLogMs > 2000L) {
+            lastDiagLogMs = now;
+            layerLog("L3-list", "out=" + arr.length() + " opened=" + opened.keySet()
+                    + " opening=" + opening + " meta=" + meta.size() + " rows=" + sb);
+        }
         return arr;
     }
 
@@ -1070,12 +1528,16 @@ public class MidiBridgePlugin extends Plugin {
     private boolean putDeviceIfLive(JSObject o, JSArray arr) {
         if (o == null) return false;
         String id = o.optString("id", "");
-        boolean live = opened.containsKey(id) || gattLive.contains(id);
-        o.put("connected", live);
+        boolean midiPort = opened.containsKey(id) || gattLive.contains(id);
+        boolean hidLinked = o.optBoolean("hid", false) && hidLinkedMacs.contains(
+                o.optString("mac", "").toUpperCase(Locale.US));
+        boolean live = midiPort;
+        int code = live ? 3 : (hidLinked ? 2 : 0);
+        o.put("connected", live || hidLinked);
         o.put("portOpen", live);
-        o.put("statusCode", live ? 3 : 0);
+        o.put("statusCode", code);
         o.put("online", live);
-        if ("bluetooth".equals(o.optString("type", "")) && !live) return false;
+        if ("bluetooth".equals(o.optString("type", "")) && !live && !o.optBoolean("hid", false)) return false;
         arr.put(o);
         return true;
     }
@@ -1108,11 +1570,15 @@ public class MidiBridgePlugin extends Plugin {
         for (BluetoothDevice dev : bonded) {
             String name = safeDeviceName(dev);
             if (!looksLikeMidiController(name) || isGenericMidiPlaceholder(name)) continue;
-            if (!isBtLinkConnected(bm, dev)) continue;
             String mac = macFromAddr(dev.getAddress());
             if (mac.isEmpty() || !seen.add(mac.toUpperCase(Locale.US))) continue;
             if (hasOpenPortForMac(mac)) continue;
-            boolean link = isBtLinkConnected(bm, dev);
+            int code = linkStatusCode(bm, mac, dev);
+            if (code < 2) {
+                layerLog("L3-list", "bonded preview offline name=" + name + " mac=" + mac);
+            }
+            boolean ready = code >= 3;
+            boolean linked = code >= 2;
             JSObject row = new JSObject();
             String key = btKeyFromAddr(dev.getAddress());
             row.put("id", key != null ? key : ("bt#" + mac.replace(":", "")));
@@ -1120,12 +1586,43 @@ public class MidiBridgePlugin extends Plugin {
             row.put("manufacturer", "");
             row.put("type", "bluetooth");
             row.put("mac", mac);
-            row.put("connected", false);
-            row.put("portOpen", false);
-            row.put("online", false);
-            row.put("statusCode", link ? 2 : 1);
+            row.put("connected", linked);
+            row.put("portOpen", ready);
+            row.put("online", ready);
+            row.put("statusCode", code);
             arr.put(row);
+            if (code >= 2 && !ready && !isMacInSystemMidiList(mac)) {
+                scheduleOpenLinkedBonded(dev, mac);
+            } else if (code >= 2 && !ready) {
+                MidiDeviceInfo listed = findMidiInfoByMac(mac);
+                if (listed != null) {
+                    final String macFinal = mac;
+                    final String nameFinal = name;
+                    mainHandler.post(() -> openInfo(listed));
+                }
+            }
         }
+    }
+
+    /** 列表里已显示「连上」时，确保尝试 open 端口或 GATT（避免仅 ACL 在线却无声） */
+    private void scheduleOpenLinkedBonded(BluetoothDevice dev, String macNorm) {
+        if (dev == null || macNorm == null || macNorm.isEmpty()) return;
+        if (hasOpenPortForMac(macNorm)) return;
+        long now = SystemClock.elapsedRealtime();
+        Long last = linkedOpenAttemptAt.get(macNorm);
+        if (last != null && now - last < LINKED_OPEN_THROTTLE_MS) return;
+        linkedOpenAttemptAt.put(macNorm, now);
+        final String addr = dev.getAddress();
+        final BluetoothDevice devRef = dev;
+        mainHandler.post(() -> {
+            if (hasOpenPortForMac(macNorm)) return;
+            String key = btKeyFromAddr(addr);
+            if (key != null && (opened.containsKey(key) || gattLive.contains(key)
+                    || gattSessions.containsKey(key) || opening.contains(key) || gattPending.contains(key))) {
+                return;
+            }
+            openBluetooth(devRef, addr);
+        });
     }
 
     private void emitDevices() {
@@ -1135,7 +1632,14 @@ public class MidiBridgePlugin extends Plugin {
     /** @param disconnectedMacNorm 蓝牙 ACL 断开时带上 MAC，Web 端可立刻标「已断开」 */
     private void emitDevices(String disconnectedMacNorm) {
         JSArray devs = deviceArray();
-        layerLog("L3-emit", "devicesChanged n=" + devs.length()
+        int n = devs.length();
+        long now = SystemClock.elapsedRealtime();
+        if (disconnectedMacNorm == null && n == lastEmitDevicesCount && now - lastEmitDevicesMs < 400L) {
+            return;
+        }
+        lastEmitDevicesCount = n;
+        lastEmitDevicesMs = now;
+        layerLog("L3-emit", "devicesChanged n=" + n
                 + (disconnectedMacNorm != null ? " disc=" + disconnectedMacNorm : ""));
         JSObject payload = new JSObject();
         payload.put("devices", devs);
@@ -1372,14 +1876,33 @@ public class MidiBridgePlugin extends Plugin {
         return n;
     }
 
-    /** 二次尝试：蓝牙重连后 getDevices() / openDevice 常需延迟 */
+    /** 二次尝试：蓝牙重连后 getDevices() / openDevice 常需延迟（入口限流） */
     private void openAllMidiRetryPass() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastRetryPassMs < RETRY_PASS_MIN_MS) {
+            if (!retryPassPending) {
+                retryPassPending = true;
+                long delay = RETRY_PASS_MIN_MS - (now - lastRetryPassMs);
+                mainHandler.postDelayed(() -> {
+                    retryPassPending = false;
+                    openAllMidiRetryPassNow();
+                }, Math.max(80L, delay));
+            }
+            return;
+        }
+        openAllMidiRetryPassNow();
+    }
+
+    private void openAllMidiRetryPassNow() {
+        lastRetryPassMs = SystemClock.elapsedRealtime();
         layerLog("L3-retry", "openAllMidiRetryPass");
-        openBondedMidiControllers();
+        ensureGattForGattOnlyMacs();
         openAllSystemMidi();
         if (preferHarmonyGattWorkarounds()) {
             ensureGattForLinkedBonded();
         }
+        openBondedMidiControllers();
+        scanHidMidiControllers();
         emitDevices();
     }
 
@@ -1480,10 +2003,52 @@ public class MidiBridgePlugin extends Plugin {
     }
 
     /** 系统蓝牙已配对、但尚未出现在 getDevices() 的 MIDI 手柄 */
+    private void rememberAclConnected(String addr) {
+        String norm = macFromAddr(addr);
+        if (!norm.isEmpty()) aclConnectedMacs.add(norm);
+    }
+
+    private void forgetAclConnected(String addr) {
+        String norm = macFromAddr(addr);
+        if (!norm.isEmpty()) aclConnectedMacs.remove(norm);
+    }
+
+    private boolean isAclConnected(BluetoothDevice dev) {
+        if (dev == null) return false;
+        String mac = macFromAddr(dev.getAddress());
+        if (!mac.isEmpty() && aclConnectedMacs.contains(mac)) return true;
+        try {
+            java.lang.reflect.Method m = dev.getClass().getMethod("isConnected");
+            Object r = m.invoke(dev);
+            return r instanceof Boolean && (Boolean) r;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void seedAclConnectedFromBonded() {
+        if (!hasBluetoothPermission()) return;
+        Context ctx = getContext();
+        if (ctx == null) return;
+        BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
+        if (bm == null || bm.getAdapter() == null) return;
+        try {
+            Set<BluetoothDevice> bonded = bm.getAdapter().getBondedDevices();
+            if (bonded == null) return;
+            for (BluetoothDevice dev : bonded) {
+                if (isAclConnected(dev) || isAnyBtProfileConnected(bm, dev)) {
+                    rememberAclConnected(dev.getAddress());
+                }
+            }
+        } catch (SecurityException ignored) {
+        }
+    }
+
     /** 已配对但未连上的手柄不要 open，否则 Web 端会误显示「在线」 */
     private boolean isBtLinkConnected(BluetoothManager bm, BluetoothDevice dev) {
         if (dev == null) return false;
         if (isAnyBtProfileConnected(bm, dev)) return true;
+        if (isAclConnected(dev)) return true;
         String mac = macFromAddr(dev.getAddress());
         if (mac.isEmpty() || midiManager == null) return false;
         MidiDeviceInfo[] infos = midiManager.getDevices();
@@ -1551,6 +2116,9 @@ public class MidiBridgePlugin extends Plugin {
                     || gattSessions.containsKey(key) || gattPending.contains(key) || gattRetry.containsKey(key)) continue;
             JSObject m = meta.get(key);
             if (m == null) continue;
+            String mac = m.optString("mac", "").toUpperCase(Locale.US);
+            if (!mac.isEmpty() && gattOnlyMacs.contains(mac)) continue;
+            if (m.optBoolean("hid", false)) continue;
             if ("bluetooth".equals(m.optString("type", ""))) closeDevice(key, "probe-purge");
         }
     }
@@ -1633,6 +2201,7 @@ public class MidiBridgePlugin extends Plugin {
             layerLog("L3-probe", "start");
             bleFound.clear();
             purgeUnopenedBluetoothMeta();
+            ensureGattForGattOnlyMacs();
             final AtomicBoolean probeDone = new AtomicBoolean(false);
             Runnable finish = () -> {
                 if (!probeDone.compareAndSet(false, true)) return;
@@ -1652,7 +2221,6 @@ public class MidiBridgePlugin extends Plugin {
                 layerLog("L3-probe", "failSafe timeout resolve");
                 finish.run();
             }, 12000);
-            openAllMidiRetryPass();
             mainHandler.postDelayed(() -> {
                 openAllMidiRetryPass();
                 mainHandler.postDelayed(finish, 1200);
@@ -1662,6 +2230,7 @@ public class MidiBridgePlugin extends Plugin {
 
     private int openBondedMidiControllers() {
         if (midiManager == null || !hasBluetoothPermission()) return 0;
+        seedAclConnectedFromBonded();
         Context ctx = getContext();
         if (ctx == null) return 0;
         BluetoothManager bm = (BluetoothManager) ctx.getSystemService(Context.BLUETOOTH_SERVICE);
@@ -1678,11 +2247,12 @@ public class MidiBridgePlugin extends Plugin {
             String addr = dev.getAddress();
             if (addr == null) continue;
             if (!isBtLinkConnected(bm, dev)) continue;
+            String macNorm = macFromAddr(addr);
+            if (isMacInSystemMidiList(macNorm)) continue;
             String key = btKeyFromAddr(addr);
             if (key == null || opened.containsKey(key) || opening.contains(key)
                     || gattLive.contains(key) || gattSessions.containsKey(key)
                     || gattPending.contains(key) || gattRetry.containsKey(key)) continue;
-            String macNorm = macFromAddr(addr);
             if (hasOpenPortForMac(macNorm)) continue;
             if (meta.containsKey(key) && !opened.containsKey(key)) meta.remove(key);
             if (!looksLikeMidiController(safeDeviceName(dev))) continue;
@@ -1796,6 +2366,7 @@ public class MidiBridgePlugin extends Plugin {
 
     @Override
     public void handleOnDestroy() {
+        if (activeInstance == this) activeInstance = null;
         Context ctx = getContext();
         if (btReceiverRegistered && ctx != null && btStateReceiver != null) {
             try {

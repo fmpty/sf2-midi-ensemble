@@ -50,10 +50,35 @@ if (!fs.existsSync(andBoot)) {
 
 pruneStaleDist();
 
-const hWww = sha12(wwwBoot);
-const hAnd = sha12(andBoot);
+function copyWwwToAndroid() {
+    if (!fs.existsSync(path.join(ROOT, 'www'))) {
+        fail('缺少 www/，请先 node scripts/build.js');
+    }
+    fs.rmSync(andPublic, { recursive: true, force: true });
+    copyDirSync(path.join(ROOT, 'www'), andPublic);
+}
+
+function copyDirSync(fromDir, toDir) {
+    fs.mkdirSync(toDir, { recursive: true });
+    for (const ent of fs.readdirSync(fromDir, { withFileTypes: true })) {
+        const from = path.join(fromDir, ent.name);
+        const to = path.join(toDir, ent.name);
+        if (ent.isDirectory()) copyDirSync(from, to);
+        else fs.copyFileSync(from, to);
+    }
+}
+
+let hWww = sha12(wwwBoot);
+let hAnd = sha12(andBoot);
 if (hWww !== hAnd) {
-    fail(`boot.js 不一致：www=${hWww} android=${hAnd}（cap sync 未成功或跳过了 mobile:sync）`);
+    console.warn(`[verify-web-in-android] boot.js 不一致（www=${hWww} android=${hAnd}），从 www 强制同步…`);
+    copyWwwToAndroid();
+    pruneStaleDist();
+    hWww = sha12(wwwBoot);
+    hAnd = sha12(andBoot);
+    if (hWww !== hAnd) {
+        fail(`boot.js 仍不一致：www=${hWww} android=${hAnd}`);
+    }
 }
 
 const text = fs.readFileSync(andBoot, 'utf8');
