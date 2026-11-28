@@ -227,6 +227,23 @@ npm run mobile:ios      # 需在 macOS 上执行（Xcode + CocoaPods）
 原生插件源码位于 `mobile/`，由 `node scripts/sync-native.js` 注入 `android/` 与 `ios/` 工程
 （同时补齐蓝牙权限、后台音频、Xcode 工程引用），因此 `npx cap sync` 之后重新执行同步即可。
 
+### Git：动态简谱分支（Android / 简谱功能主线）
+
+GitHub 上游 [fmpty/sf2-midi-ensemble](https://github.com/fmpty/sf2-midi-ensemble) 的 **`动态简谱`** 分支是**动态简谱 + 移动端近期功能**的主线；本仓库 `main` 偏桌面打包，**装 APK 请始终在 `动态简谱` 上开发**。
+
+联想平板等机型 MIDI 适配（HID 不得替代系统 `openDevice`、保留鸿蒙 GATT 兼容）已合入本地 `动态简谱`（在 `github/动态简谱` 之上）。
+
+日常流程：
+
+```bash
+git checkout 动态简谱
+git fetch github
+git merge github/动态简谱    # 先对齐上游最新，再改代码
+npm run mobile:android       # 含 Web 构建 + cap sync + 原生 sync + APK（勿只跑 gradlew）
+```
+
+远程：`origin` 为内网镜像；`github` 为上游。推送上游需 **fmpty** 仓库写权限账号。
+
 ### 移动端使用
 
 1. 安装 APK / IPA 后打开应用，点「启动音频引擎」；
