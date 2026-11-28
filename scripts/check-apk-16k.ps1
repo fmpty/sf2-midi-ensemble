@@ -13,6 +13,10 @@ if (-not $Apk) {
     }
 }
 $sdk = $env:ANDROID_HOME
+if (-not $sdk) {
+    $projectSdk = (Resolve-Path (Join-Path $PSScriptRoot "..\.tools\android-sdk") -ErrorAction SilentlyContinue).Path
+    if ($projectSdk) { $sdk = $projectSdk }
+}
 if (-not $sdk) { $sdk = Join-Path $env:LOCALAPPDATA "Android\Sdk" }
 $zipalign = Get-ChildItem -Path (Join-Path $sdk "build-tools") -Recurse -Filter "zipalign.exe" -ErrorAction SilentlyContinue |
     Sort-Object FullName -Descending | Select-Object -First 1

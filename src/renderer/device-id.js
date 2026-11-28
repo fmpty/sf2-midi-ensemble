@@ -46,7 +46,7 @@ export function isBluetoothMidiEntry(dev) {
     return type === 'bluetooth' || id.startsWith('bt#') || !!dev?.guessBluetooth;
 }
 
-/** 在线：Android/iOS 看 portOpen；Web MIDI 看 state/connection */
+/** 在线：原生蓝牙以 portOpen 为准（可演奏）；Web MIDI 看 state/connection */
 export function isMidiDeviceOnline(dev) {
     if (dev.portOpen === true) return true;
     if (dev.statusCode === 3) return true;
