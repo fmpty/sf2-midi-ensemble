@@ -1,2 +1,2 @@
 /** 构建时写入，logcat 里对照是否装到新包 */
-export const MIDI_WEB_BUILD_ID = "2026-11-30T07-28-00-716Z";
+export const MIDI_WEB_BUILD_ID = "2026-11-30T08-54-21-231Z";

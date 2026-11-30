@@ -88,11 +88,14 @@ public class MidiBridgePlugin extends Plugin {
     private static final UUID CLIENT_CONFIG = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final long SCAN_MS = 8000L;
     private static final String LAYER_LOG = "MidiBridgeLayer";
+    /** 联调时改为 true；默认关以免 logcat 刷屏拖慢 MIDI */
+    private static final boolean MIDI_LAYER_VERBOSE = false;
     private static MidiBridgePlugin activeInstance;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private static void layerLog(String layer, String msg) {
+        if (!MIDI_LAYER_VERBOSE) return;
         Log.i(LAYER_LOG, "[MIDI scan][" + layer + "] " + msg);
     }
 

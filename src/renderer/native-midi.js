@@ -421,10 +421,6 @@ export class NativeMidiHub {
         if (!data || !data.length) return;
         this._touchMidiActivity(id);
         const macHint = ev.mac ? String(ev.mac) : '';
-        if (!this._lastMidiLogAt || Date.now() - this._lastMidiLogAt > 2000) {
-            this._lastMidiLogAt = Date.now();
-            midiLayerLog('L4-cap', 'midiMessage sample', { id, mac: macHint || null, played: !!ev.played });
-        }
         this.onRawMidi(id, macHint);
         const route = this.resolveRoute(id);
         if (!routeAcceptsMidiInput(route)) return;

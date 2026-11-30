@@ -2,7 +2,8 @@
 
 export const MIDI_LAYER_LOG_REV = 'rec-layers';
 
-function layerLogEnabled() {
+/** 排障开关：localStorage.setItem('midi-layer-debug','1') */
+export function midiLayerDebugOn() {
     try {
         return localStorage.getItem('midi-layer-debug') === '1';
     } catch {
@@ -11,7 +12,7 @@ function layerLogEnabled() {
 }
 
 export function midiLayerLog(layer, message, detail) {
-    if (!layerLogEnabled()) return '';
+    if (!midiLayerDebugOn()) return '';
     let extra = '';
     if (detail !== undefined) {
         try {

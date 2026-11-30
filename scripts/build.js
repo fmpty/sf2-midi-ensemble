@@ -177,7 +177,7 @@ async function build() {
         legalComments: 'none',
         logLevel: 'info',
         define: {
-            __MIDI_DEBUG__: 'true',
+            __MIDI_DEBUG__: 'false',
         },
     };
     if (watch) {

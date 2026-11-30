@@ -1,7 +1,7 @@
 /**
  * 将 MIDI 扫描结果完整打进日志（应用内 + console，便于 adb logcat）。
  */
-import { midiLayerLog } from './midi-layer-log.js';
+import { midiLayerDebugOn, midiLayerLog } from './midi-layer-log.js';
 import {
     deviceMac,
     isBluetoothMidiEntry,
@@ -35,6 +35,7 @@ export function logMidiDeviceScanDiagnostics({
     routeOnlineFromScan,
     logFn,
 }) {
+    if (!midiLayerDebugOn()) return;
     const tag = '[MIDI scan]';
     const emit = (msg, kind = 'info') => {
         console.log(tag, msg);

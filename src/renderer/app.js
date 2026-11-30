@@ -15,9 +15,7 @@ import { initLayout, tierFromWidth, scheduleSyncJianpuPianoMetrics } from './lay
 import { LiveJianpuPanel } from './live-jianpu.js';
 import { installNoteLeakGuard } from './note-leak-guard.js';
 import { logMidiDeviceScanDiagnostics } from './device-scan-log.js';
-import { midiLayerLog, MIDI_LAYER_LOG_REV } from './midi-layer-log.js';
-import { midiTrace, setMidiDebugSink } from './midi-debug.js';
-import { MIDI_WEB_BUILD_ID } from './midi-build-id.js';
+import { midiTrace, setMidiDebugSink, MIDI_DEBUG } from './midi-debug.js';
 import {
     installPerformanceCapture,
     startRecording,
@@ -379,11 +377,6 @@ function syncEngineProgramForChannel(ch) {
     if (!route || !engine?.started) return;
     route.muted = effectiveMuted(route);
     if (isOverdubCapturing()) {
-        midiLayerLog('L7-rec', 'syncMonitorRoute', {
-            ch: c,
-            drum: !!route.isDrum,
-            prog: route.isDrum ? route.drumProgram : route.program,
-        });
     }
     engine.applyRoute({ ...route, channel: c });
     invalidatePlaybackProgramOnChannel(c);
@@ -681,12 +674,6 @@ function syncDevices(list, opts = {}) {
         if (isNativeMidiAvailable() && rawNative.length === 0 && raw.length > 0) {
             raw = [];
         }
-        midiLayerLog('L5-js', 'syncDevices begin', {
-            rawN: raw.length,
-            rawNativeN: rawNative.length,
-            manualProbe: !!pendingOpts.manualProbe,
-            disconnectedMac: pendingOpts.disconnectedMac || null,
-        });
         const probeEntriesEarly = pendingOpts.manualProbe && pendingOpts.probe?.entries
             ? pendingOpts.probe.entries
             : null;
@@ -816,16 +803,6 @@ function syncDevices(list, opts = {}) {
             saveConfig();
             pushRoutesToNative();
         }
-
-        const routeSummary = Object.values(state.routes)
-            .filter((r) => r.kind === 'midi')
-            .map((r) => ({
-                key: r.key,
-                mac: r.deviceMac,
-                deviceId: r.deviceId,
-                online: r.online,
-            }));
-        midiLayerLog('L5-js', 'syncDevices end', { onlineIds: [...onlineIds], onlineMacs: [...onlineMacs], routes: routeSummary });
 
         if (isNativeMidiAvailable()) {
             logMidiDeviceScanDiagnostics({
@@ -1932,28 +1909,10 @@ function applyRecordedProgramPatch(ch, patch, { via = 'tape' } = {}) {
     if (engine?.native) {
         const bridge = nativePianoBridge();
         if (bridge?.setChannelProgram) {
-            if (isOverdubCapturing() || isPlaying()) {
-                midiLayerLog('L7-rec', 'applyTapePatchSync', {
-                    via,
-                    ch: c,
-                    drum: !!patch.drum,
-                    prog,
-                    mon: overdubLiveCaptureChannel(),
-                });
-            }
             bridge.setChannelProgram(c, prog, !!patch.drum, bank);
             markPlaybackProgramApplied(c, patch);
             return;
         }
-    }
-    if (isOverdubCapturing() || isPlaying()) {
-        midiLayerLog('L7-rec', 'applyTapePatchAsync', {
-            via,
-            ch: c,
-            drum: !!patch.drum,
-            prog,
-            mon: overdubLiveCaptureChannel(),
-        });
     }
     if (typeof engine.applyRoute === 'function') {
         engine.applyRoute({
@@ -1992,8 +1951,6 @@ function performRecordedEvent(e) {
                 const layerProg = takePlaybackLayerProgramForNote(e);
                 if (layerProg?.patch?.ready) {
                     applyRecordedProgramPatch(layerProg.ch, layerProg.patch, { via: 'noteOn' });
-                } else if ((e.ch | 0) !== playCh) {
-                    midiLayerLog('L7-rec', 'noteChFix', { evCh: e.ch | 0, playCh, layer: e.recLayer });
                 }
             }
             const vel = playbackVelocity(e.b);
@@ -2496,13 +2453,7 @@ async function main() {
         flashActivity(route.key, info.note, info.velocity);
     };
     hub.onError = (e) => log(`MIDI 错误：${e.message}`, 'error');
-    setMidiDebugSink((line) => log(line, 'info'));
-
-    midiLayerLog('L4-cap', 'web-boot', {
-        rev: MIDI_LAYER_LOG_REV,
-        build: MIDI_WEB_BUILD_ID,
-        native: isNativeMidiAvailable(),
-    });
+    if (MIDI_DEBUG) setMidiDebugSink((line) => log(line, 'info'));
 
     if (isNativeMidiAvailable() && typeof hub.requestBluetoothPermissionsAtLaunch === 'function') {
         setTimeout(() => {

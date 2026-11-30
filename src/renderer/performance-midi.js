@@ -3,7 +3,6 @@
  * 多出来的通道（超过 16）写在分轨名称 ch-N 里，本应用导入时能还原。
  */
 import { transformVelocity } from './midi.js';
-import { midiLayerLog, MIDI_LAYER_LOG_REV } from './midi-layer-log.js';
 import { recordingPlaybackLikeSmf, syncRecordingToSmfTracks } from './recording-smf-sync.js';
 import {
     beginPlaybackProgramGuards,
@@ -658,15 +657,6 @@ export function startRecording(routes, opts = {}) {
         ? planLayerStart(primaryRoute, baseForCh, currentCaptureLayer, { append })
         : { channel: 0 };
     const captureCh = plan.channel | 0;
-    midiLayerLog('L7-rec', 'planLayerStart', {
-        rev: MIDI_LAYER_LOG_REV,
-        append,
-        layer: currentCaptureLayer,
-        captureCh,
-        drum: !!primaryRoute?.isDrum,
-        snapCh: plan.snapshot?.ch,
-    });
-
     capturing = true;
     for (const r of routes || []) {
         if (!r || r.enabled === false) continue;
