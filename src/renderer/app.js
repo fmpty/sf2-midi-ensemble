@@ -30,6 +30,7 @@ import {
     stopPlayback,
     isPlaying,
     loadPerformance,
+    clearPerformanceSession,
     parseMidi,
     downloadMidiFile,
     midiFileBase64,
@@ -42,7 +43,10 @@ import {
     getPerformanceEvents,
     jianpuUsesRecordingLayers,
     summarizeRecordingLayers,
+    recordingPlaybackLikeSmf,
     overdubRevealTrackId,
+    overdubRevealJianpuTrackId,
+    jianpuPreferSmfTracks,
     computeJianpuLoopTilePeriods,
     jianpuLoopTileSyncMs,
     recordingLayerExportSummary,
@@ -61,7 +65,8 @@ import {
     overdubLiveCaptureChannel,
     invalidatePlaybackProgramOnChannel,
     recordingLayerProgramSnapshot,
-    recordingPlaybackLikeSmf,
+    isPlaybackSmfTapeActive,
+    willPlayAccompanimentAsSmfTape,
 } from './performance-midi.js';
 import { restoreLayerTapeOnEngine } from './layer-engine-sync.js';
 import {
@@ -133,8 +138,10 @@ function nextFrame() {
 }
 
 function jianpuScoreLoopTileOpts(events, tracks) {
-    if (!performancePlayLoopOn() || !jianpuUsesRecordingLayers(events)) return undefined;
-    const exclude = isOverdubCapturing() ? overdubRevealTrackId() : null;
+    if (!performancePlayLoopOn()) return undefined;
+    const useLoopTiles = jianpuUsesRecordingLayers(events) || jianpuPreferSmfTracks(events);
+    if (!useLoopTiles) return undefined;
+    const exclude = isOverdubCapturing() ? overdubRevealJianpuTrackId(events) : null;
     const periods = computeJianpuLoopTilePeriods(events, tracks, exclude);
     if (!periods.size) return undefined;
     return { loopTilePeriods: periods };
@@ -151,9 +158,18 @@ function refreshJianpuScore({ live = false } = {}) {
     }
     const events = getPerformanceEvents();
     const layered = jianpuUsesRecordingLayers(events);
-    const tracks = layered
-        ? summarizeRecordingLayers(events)
-        : summarizePerformanceTracks(events).filter((t) => t.noteOns > 0);
+    const preferSmf = jianpuPreferSmfTracks(events);
+    const smfTracks = preferSmf || recordingPlaybackLikeSmf(events);
+    let tracks = smfTracks
+        ? summarizePerformanceTracks(events)
+        : layered
+            ? summarizeRecordingLayers(events)
+            : summarizePerformanceTracks(events);
+    const revealLayer = isOverdubCapturing() ? overdubRevealTrackId() : null;
+    const revealJianpuId = overdubRevealJianpuTrackId(events);
+    tracks = tracks.filter(
+        (t) => t.noteOns > 0 || (revealJianpuId != null && t.id === revealJianpuId),
+    );
     const routeFn = (ch, drum) => routeForMidiChannel(ch, drum);
     let dur = Math.max(JIANPU_TIMELINE_MIN_MS, jianpuTimelineDurationMs());
     const tileOpts = jianpuScoreLoopTileOpts(events, tracks);
@@ -163,10 +179,15 @@ function refreshJianpuScore({ live = false } = {}) {
     }
   const scoreOpts = tileOpts;
     if (capturing && live) {
-        const reveal = overdubRevealTrackId();
+        const revealIds = revealJianpuId
+            ? [revealJianpuId, revealLayer].filter(Boolean)
+            : revealLayer
+                ? [revealLayer]
+                : [];
         const liveOpts = {
             ...scoreOpts,
-            ...(reveal ? { revealProgressTrackIds: [reveal] } : {}),
+            preserveTrackMutes: liveJianpu.hasMutedTracks(),
+            ...(revealIds.length ? { revealProgressTrackIds: revealIds } : {}),
         };
         liveJianpu.updateLiveTimeline(
             events,
@@ -324,7 +345,25 @@ function primaryInputRoute() {
 function restoreRecordedLayerProgramsOnEngine() {
     if (!engine?.started || !hasPerformance()) return;
     if (isCapturing() && !isOverdubCapturing()) return;
+    /** 与导入 MIDI 相同：播放中由磁带 0xc0 驱动，勿用层补丁与 UI 反复盖通道 */
+    if (isPlaying() && isPlaybackSmfTapeActive()) return;
     restoreLayerTapeOnEngine(getPerformanceEvents(), applyRecordedProgramPatch);
+}
+
+function shouldDeferTapeRestore() {
+    return willPlayAccompanimentAsSmfTape() || isPlaybackSmfTapeActive();
+}
+
+/** 叠录：只把当前 UI 乐器写到「正在录」的通道，伴奏通道交给播放磁带里的 Program */
+function primeOverdubMonitorRouteOnly() {
+    const cap = overdubLiveCaptureChannel();
+    if (cap == null || !engine?.started) return;
+    const route = routeForChannel(cap) || primaryInputRoute();
+    if (!route) return;
+    route.muted = effectiveMuted(route);
+    engine.applyRoute({ ...route, channel: cap });
+    invalidatePlaybackProgramOnChannel(cap);
+    pushRoutesToNative();
 }
 
 function syncEngineProgramForChannel(ch) {
@@ -332,7 +371,7 @@ function syncEngineProgramForChannel(ch) {
     if (isOverdubCapturing()) {
         const mon = overdubLiveCaptureChannel();
         if (mon != null && c !== mon) {
-            restoreRecordedLayerProgramsOnEngine();
+            if (!shouldDeferTapeRestore()) restoreRecordedLayerProgramsOnEngine();
             return;
         }
     }
@@ -348,7 +387,7 @@ function syncEngineProgramForChannel(ch) {
     }
     engine.applyRoute({ ...route, channel: c });
     invalidatePlaybackProgramOnChannel(c);
-    restoreRecordedLayerProgramsOnEngine();
+    if (!shouldDeferTapeRestore()) restoreRecordedLayerProgramsOnEngine();
 }
 
 function syncAllEngineRoutes() {
@@ -378,7 +417,7 @@ function applyRoute(route) {
         }
         engine.applyRoute({ ...route, channel: cap });
         pushRoutesToNative();
-        restoreRecordedLayerProgramsOnEngine();
+        if (!shouldDeferTapeRestore()) restoreRecordedLayerProgramsOnEngine();
         return;
     }
     engine.applyRoute(route);
@@ -1916,7 +1955,7 @@ function applyRecordedProgramPatch(ch, patch, { via = 'tape' } = {}) {
 function performRecordedEvent(e) {
     if (!engine || !engine.started) return;
     const trackMuted = isPlaybackMutedForEvent(e);
-    const smfTape = recordingPlaybackLikeSmf(getPerformanceEvents());
+    const smfTape = isPlaybackSmfTapeActive();
     const playCh = smfTape ? (e.ch | 0) : playbackChannelForEvent(e);
     enterPlaybackSink();
     try {
@@ -2006,6 +2045,8 @@ function updateRecUi() {
         btnPlayRec.disabled = !hasPlaybackSource() || (recording && !overdub) || playing;
     }
     btnExport.disabled = recording || playing || !hasPerformance();
+    const btnClear = document.getElementById('btn-rec-clear');
+    if (btnClear) btnClear.disabled = recording || playing || !hasPerformance();
     if (recording && overdub) {
         const recT = recordingElapsedMs();
         if (playing) {
@@ -2044,17 +2085,23 @@ function updateRecUi() {
     }
 }
 
+function midiExportOptions() {
+    if (!liveJianpu?.hasMutedTracks()) return {};
+    return { mutedTrackIds: liveJianpu.getMutedTrackIds() };
+}
+
 async function savePerformanceFile(filename) {
     const safeName = sanitizeMidiFilename(filename);
+    const exp = midiExportOptions();
     try {
         if (isElectron() && window.api && typeof window.api.saveMidiFile === 'function') {
-            const filePath = await window.api.saveMidiFile(safeName, toMidiBytes());
+            const filePath = await window.api.saveMidiFile(safeName, toMidiBytes(exp));
             log(`已保存到 ${filePath}`, 'ok');
             return;
         }
         const synth = nativeSynthPlugin();
         if (synth && typeof synth.saveMidi === 'function') {
-            const res = await synth.saveMidi({ filename: safeName, data: midiFileBase64() });
+            const res = await synth.saveMidi({ filename: safeName, data: midiFileBase64(exp) });
             if (res && res.path) {
                 log(`已保存到 ${res.path}`, 'ok');
                 return;
@@ -2072,6 +2119,7 @@ function bindPerformance() {
     const btnPlay = document.getElementById('btn-rec-play');
     const btnExport = document.getElementById('btn-rec-export');
     const btnImport = document.getElementById('btn-rec-import');
+    const btnClear = document.getElementById('btn-rec-clear');
     const vol = document.getElementById('rec-volume');
     const volVal = document.getElementById('rec-volume-val');
     if (!btnRec || !btnPlay || !btnExport || !btnImport) return;
@@ -2132,8 +2180,12 @@ function bindPerformance() {
     const startPlaybackSession = (logMsg) => {
         const loop = performancePlayLoopOn();
         refreshJianpuScore({ live: isCapturing() });
-        restoreRecordedLayerProgramsOnEngine();
-        if (isOverdubCapturing()) syncAllEngineRoutes();
+        if (willPlayAccompanimentAsSmfTape()) {
+            if (isOverdubCapturing()) primeOverdubMonitorRouteOnly();
+        } else {
+            restoreRecordedLayerProgramsOnEngine();
+            if (isOverdubCapturing()) syncAllEngineRoutes();
+        }
         showTab('play');
         liveJianpu?.resetPlaybackCursor();
         playPerformance(
@@ -2176,8 +2228,6 @@ function bindPerformance() {
             }
             const routes = state.order.map((k) => state.routes[k]).filter(Boolean);
             startRecording(routes, { append: true });
-            restoreRecordedLayerProgramsOnEngine();
-            syncAllEngineRoutes();
             liveJianpu?.resetPlaybackCursor({ skipRender: true });
             refreshJianpuScore({ live: true });
             const loop = performancePlayLoopOn();
@@ -2259,6 +2309,29 @@ function bindPerformance() {
         });
         input.click();
     });
+    if (btnClear) {
+        btnClear.addEventListener('click', () => {
+            if (isCapturing() || isPlaying()) {
+                log('请先停止录制或播放', 'warn');
+                updateRecUi();
+                return;
+            }
+            if (!hasPerformance()) return;
+            clearPerformanceSession();
+            abortPerformancePlayback();
+            if (jianpuLiveRefreshTimer) {
+                clearTimeout(jianpuLiveRefreshTimer);
+                jianpuLiveRefreshTimer = 0;
+            }
+            liveJianpu?.clearScore();
+            liveJianpu?.resetPlaybackCursor();
+            renderPracticeTrackPicker();
+            restoreRecordedLayerProgramsOnEngine();
+            syncAllEngineRoutes();
+            log('已清除演奏数据（录制与导入）', 'ok');
+            updateRecUi();
+        });
+    }
     updateRecUi();
     if (hasPerformance()) refreshJianpuScore();
     else renderPracticeTrackPicker();

@@ -1,5 +1,7 @@
 /**
- * 叠录轨与「导入的多轨 SMF」共用一套数据：每轨 trk、固定 ch、磁带里的 0xc0 按时间回放。
+ * 叠录 = 手头就是一首多轨 SMF：
+ * - 播放并录制 / 播放：与导入 MIDI 相同（按 trk、磁带 Program、简谱点轨名静音）
+ * - 不静音旧轨 → 追加轨；静音旧轨 → 等同换轨，导出时不含静音轨
  */
 import {
     alignNoteChannelsToLayerPatches,
@@ -13,8 +15,12 @@ import {
 /** @param {object[] | null | undefined} list */
 export function recordingPlaybackLikeSmf(list) {
     if (!list?.length) return false;
+    const hasTrk = list.some((e) => e.trk != null);
+    if (hasTrk) {
+        return list.every((e) => e.recLayer == null || e.trk != null);
+    }
     const hasRec = listUsesRecordingLayers(list);
-    if (!hasRec) return list.some((e) => e.trk != null);
+    if (!hasRec) return false;
     return list.every((e) => e.recLayer == null || e.trk != null);
 }
 

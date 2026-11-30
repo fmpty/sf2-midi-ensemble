@@ -158,7 +158,7 @@
                 </div>
                 <div class="rec-box">
                     <h2>演奏记录</h2>
-                    <p class="hint">一轨一轨叠：录完点停止 → 换乐器 →「播放并录制」录下一轨（可勾循环）。全部录完后导出多轨 MIDI。</p>
+                    <p class="hint">与导入多轨相同：不静音旧轨=追加；点简谱左侧轨名静音后「播放并录制」=换轨伴奏。导出不含静音轨。</p>
                     <div class="row row-toggles">
                         <button id="btn-rec" type="button" class="mini" title="首次录制或 Shift+录制清空。有内容时再点=只加新轨不播放">录制</button>
                         <button id="btn-rec-play-rec" type="button" class="mini" disabled title="播放已有轨并同步录入新轨">播放并录制</button>
@@ -166,6 +166,7 @@
                         <label class="chk" title="勾选后播放会自动从头循环；不勾选播完即停"><input type="checkbox" id="rec-play-loop">循环</label>
                         <button id="btn-rec-export" type="button" class="mini" disabled>导出 MIDI</button>
                         <button id="btn-rec-import" type="button" class="mini">导入 MIDI</button>
+                        <button id="btn-rec-clear" type="button" class="mini" disabled title="丢弃当前录制与导入，恢复为空">清除</button>
                     </div>
                     <div class="row">
                         <label for="rec-volume">播放音量</label>

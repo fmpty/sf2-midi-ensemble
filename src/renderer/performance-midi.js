@@ -15,6 +15,7 @@ import {
     forEachLayerProgramPatch,
     invalidatePlaybackProgramOnChannel,
     layerJianpuId,
+    listUsesRecordingLayers,
     markPlaybackProgramApplied,
     markPlaybackProgramFromEvent,
     planLayerStart,
@@ -93,7 +94,19 @@ let playLoopLengthMs = 0;
 let overdubLoopPass = 0;
 let overdubLoopLengthMs = 0;
 let overdubGapOffsetInPassMs = 0;
+/** 本次 playPerformance 的时间轴是否按 SMF 磁带播（与 playbackSlot/base 一致，不含正在录的半成品轨） */
+let playbackSmfTapeActive = false;
 const LOOP_LEN_MIN_MS = 400;
+
+export function isPlaybackSmfTapeActive() {
+    return playbackSmfTapeActive;
+}
+
+/** 即将播放的时间轴是否为已同步的 SMF 磁带（伴奏槽或全量 events） */
+export function willPlayAccompanimentAsSmfTape() {
+    const base = playbackSlot?.length ? playbackSlot : events;
+    return base.length > 0 && recordingPlaybackLikeSmf(base);
+}
 
 export function enterPlaybackSink() {
     playbackSinkDepth++;
@@ -126,24 +139,132 @@ function layerIdFromJianpuTrack(id) {
     return m ? (Number(m[1]) | 0) : null;
 }
 
+function trkFromJianpuTrackId(id) {
+    const m = /^t-(\d+)$/.exec(String(id || ''));
+    return m ? (Number(m[1]) | 0) : null;
+}
+
+/** 单轨 SMF 上各通道的循环周期（与 layerLoopPeriodMs 同类） */
+export function trkLoopPeriodMs(events, trk) {
+    const want = trk | 0;
+    let ownMax = 0;
+    for (const e of events || []) {
+        if (e.trk == null || (e.trk | 0) !== want) continue;
+        if (e.type === 0x90 && e.b > 0) {
+            const ms = e.ms | 0;
+            if (ms > ownMax) ownMax = ms;
+        }
+    }
+    return Math.max(ownMax + 120, LOOP_LEN_MIN_MS);
+}
+
 /**
- * 已完成录制层每轨循环周期（简谱横向平铺）；excludeTrackId 一般为正在录的 layer-N。
+ * 循环播放时按 SMF 轨号平铺短轨（与 expandLayerTiledPlayback 对齐）。
+ */
+function expandSmfTrkTiledPlayback(list, loopLen, skipTrk = -1) {
+    if (loopLen <= 0 || !list?.length) return list;
+    const periodCache = new Map();
+    const out = [];
+    for (const e of list) {
+        const t = e.trk != null ? (e.trk | 0) : -1;
+        if (t < 0 || t === (skipTrk | 0)) {
+            out.push(e);
+            continue;
+        }
+        if (!periodCache.has(t)) periodCache.set(t, trkLoopPeriodMs(list, t));
+        const period = periodCache.get(t);
+        if (period >= loopLen - 8) {
+            out.push(e);
+            continue;
+        }
+        const baseMs = e.ms | 0;
+        let k = 0;
+        let ms = baseMs;
+        let dup = 0;
+        while (ms < loopLen) {
+            if (dup === 0) out.push(e);
+            else out.push({ ...e, ms, ord: (e.ord | 0) + dup });
+            dup += 1;
+            k += 1;
+            ms = baseMs + k * period;
+        }
+    }
+    out.sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
+    return out;
+}
+
+/**
+ * 外部 Type-0 / 单轨多通道：按通道拆成与 App 导出一致的多 trk，避免简谱全挤在轨 1。
+ * @param {object[]} list
+ */
+function normalizeSmfTracksAfterImport(list) {
+    if (!list?.length) return list;
+    const src = list.map((e) => ({ ...e }));
+    const noteOns = src.filter((e) => e.type === 0x90 && e.b > 0);
+    if (!noteOns.length) return src;
+    const trks = new Set();
+    for (const e of noteOns) {
+        if (e.trk != null) trks.add(e.trk | 0);
+    }
+    if (trks.size > 1) return src;
+    const chFirst = new Map();
+    for (const e of noteOns) {
+        const ch = e.ch | 0;
+        if (!chFirst.has(ch)) chFirst.set(ch, e.ms | 0);
+    }
+    const chs = [...chFirst.keys()].sort((a, b) => {
+        const ta = chFirst.get(a) | 0;
+        const tb = chFirst.get(b) | 0;
+        if (ta !== tb) return ta - tb;
+        if (a === 9) return -1;
+        if (b === 9) return 1;
+        return a - b;
+    });
+    if (chs.length <= 1) return src;
+    const chToTrk = new Map();
+    chs.forEach((ch, i) => chToTrk.set(ch, i));
+    for (const e of src) {
+        const ch = e.ch | 0;
+        if (!chToTrk.has(ch)) continue;
+        e.trk = chToTrk.get(ch);
+        const drum = !!(e.drum || ch === 9);
+        const named = (e.trkName || '').trim();
+        if (!named) {
+            e.trkName = channelLabel(ch, drum);
+        }
+    }
+    return src;
+}
+
+/**
+ * 已完成录制层 / SMF 轨每轨循环周期（简谱横向平铺）；excludeTrackId 为 t-N 或 layer-N。
  */
 export function computeJianpuLoopTilePeriods(events, trackMetas, excludeTrackId = null) {
     const list = resolvedPerformanceList(events);
     const map = new Map();
     for (const t of trackMetas || []) {
         if (excludeTrackId && t.id === excludeTrackId) continue;
+        const trk = t.trk != null ? (t.trk | 0) : trkFromJianpuTrackId(t.id);
+        if (trk != null && (t.trk != null || trkFromJianpuTrackId(t.id) != null)) {
+            let ownMax = -1;
+            for (const e of list) {
+                if (e.trk == null || (e.trk | 0) !== trk) continue;
+                if (e.type !== 0x90 || e.b <= 0) continue;
+                ownMax = Math.max(ownMax, e.ms | 0);
+            }
+            if (ownMax < 0) continue;
+            map.set(t.id, Math.max(ownMax + 120, LOOP_LEN_MIN_MS));
+            continue;
+        }
         const layer = t.recLayer != null ? (t.recLayer | 0) : layerIdFromJianpuTrack(t.id);
         if (layer == null || layer < 0) continue;
-        let ownMax = 0;
+        let ownMax = -1;
         for (const e of list) {
             if (eventRecLayer(e) !== layer) continue;
             if (e.type !== 0x90 || e.b <= 0) continue;
-            const ms = e.ms | 0;
-            if (ms > ownMax) ownMax = ms;
+            ownMax = Math.max(ownMax, e.ms | 0);
         }
-        if (!ownMax) continue;
+        if (ownMax < 0) continue;
         const period = Math.max(ownMax + 120, LOOP_LEN_MIN_MS);
         map.set(t.id, period);
     }
@@ -267,10 +388,36 @@ function liveCaptureChannel(ch) {
 function maxRecLayerInList(list) {
     let m = -1;
     for (const e of list || []) {
-        const L = eventRecLayer(e);
+        if (e.recLayer == null) continue;
+        const L = e.recLayer | 0;
         if (L > m) m = L;
     }
     return m;
+}
+
+function maxTrkInList(list) {
+    let m = -1;
+    for (const e of list || []) {
+        if (e.trk == null) continue;
+        const t = e.trk | 0;
+        if (t > m) m = t;
+    }
+    return m;
+}
+
+function nextCaptureLayerIndex(base) {
+    return Math.max(maxRecLayerInList(base), maxTrkInList(base)) + 1;
+}
+
+/** 简谱按 SMF 轨 (t-N) 展示：导入多轨、或已有 trk 的叠录时间线 */
+export function jianpuPreferSmfTracks(events) {
+    const list = resolvedPerformanceList(events);
+    if (importedSmfMultiTrack) return true;
+    const withTrk = list.filter((e) => e.trk != null);
+    if (!withTrk.length) return false;
+    if (jianpuTrackGrouping(list) === 'smf') return true;
+    const trks = new Set(withTrk.map((e) => e.trk | 0));
+    return trks.size > 1;
 }
 
 export function recordingLayerCount(events) {
@@ -284,11 +431,23 @@ function stampRecLayer(ev) {
     if (!capturing) return;
     ev.recLayer = currentCaptureLayer;
     ev.jianpuLane = layerJianpuId(currentCaptureLayer);
+    if (importedSmfMultiTrack || events.some((e) => e.trk != null)) {
+        ev.trk = currentCaptureLayer;
+        const name = recordingLayerTrackName(currentCaptureLayer, events);
+        if (name) ev.trkName = name;
+    }
 }
 
 export function overdubRevealTrackId() {
     if (!isOverdubCapturing()) return null;
     return layerJianpuId(currentCaptureLayer);
+}
+
+/** 简谱高亮轨 ID：SMF 时间线为 t-N，纯叠录层为 layer-N */
+export function overdubRevealJianpuTrackId(events) {
+    if (!isOverdubCapturing()) return null;
+    if (jianpuPreferSmfTracks(events)) return smfTrackId(currentCaptureLayer);
+    return overdubRevealTrackId();
 }
 
 export function isCapturing() {
@@ -360,8 +519,10 @@ export function installPerformanceCapture(engine) {
     const noteOn = engine.noteOn.bind(engine);
     const noteOff = engine.noteOff.bind(engine);
     const sendMessage = engine.sendMessage.bind(engine);
+    /** 仅在录入时改写通道；回放磁带必须用事件里的 ch（否则伴奏 ch9 会被拉到 monitor ch0） */
+    const outCh = (ch) => (shouldCapture() ? liveCaptureChannel(ch) : (ch | 0));
     engine.noteOn = (ch, n, v) => {
-        const capCh = liveCaptureChannel(ch);
+        const capCh = outCh(ch);
         if (shouldCapture()) {
             touchLiveRouteProgram(capCh);
             if ((v | 0) > 0) pushNoteOn(capCh, n, v);
@@ -370,7 +531,7 @@ export function installPerformanceCapture(engine) {
         noteOn(capCh, n, v);
     };
     engine.noteOff = (ch, n) => {
-        const capCh = liveCaptureChannel(ch);
+        const capCh = outCh(ch);
         if (shouldCapture()) pushNoteOff(capCh, n);
         noteOff(capCh, n);
     };
@@ -477,7 +638,7 @@ export function startRecording(routes, opts = {}) {
         playbackSlot = base.map((e) => ({ ...e }));
         events = base.map((e) => ({ ...e }));
         captureSlot = [];
-        currentCaptureLayer = maxRecLayerInList(base) + 1;
+        currentCaptureLayer = nextCaptureLayerIndex(base);
         clearOverdubMasterClock();
         seq = 0;
         for (const e of base) {
@@ -593,7 +754,9 @@ export function summarizeRecordingLayers(events) {
 }
 
 export function jianpuUsesRecordingLayers(events) {
-    return isOverdubCapturing() || recordingLayerCount(events || getPerformanceEvents()) > 1;
+    const list = events || getPerformanceEvents();
+    if (jianpuPreferSmfTracks(list)) return false;
+    return isOverdubCapturing() || recordingLayerCount(list) > 1;
 }
 
 export function jianpuTimelineDurationMs() {
@@ -705,6 +868,19 @@ export function summarizePerformanceTracks(events) {
                 row.name = `${row.name} · 鼓`;
             } else if (row.ch != null) {
                 row.name = `${row.name} · ${channelLabel(row.ch, row.drumCh > 0)}`;
+            }
+        }
+        if (isOverdubCapturing()) {
+            const id = smfTrackId(currentCaptureLayer);
+            if (!map.has(id)) {
+                map.set(id, {
+                    id,
+                    trk: currentCaptureLayer,
+                    ch: 0,
+                    name: `${recordingLayerTrackName(currentCaptureLayer, list)}…`,
+                    noteOns: 0,
+                    drumCh: 0,
+                });
             }
         }
     } else {
@@ -940,6 +1116,13 @@ function recordingExportEvents() {
     });
 }
 
+/** 导出时去掉简谱里静音的轨（换轨：静音被替换的旧轨即可） */
+export function filterEventsForMidiExport(list, mutedTrackIds) {
+    const src = list || [];
+    if (!mutedTrackIds?.size) return src;
+    return src.filter((e) => !mutedTrackIds.has(practiceIdForEvent(e, src)));
+}
+
 /** 导出/保存用文件名：强制标准后缀 .mid */
 export function sanitizeMidiFilename(name, fallback = 'performance.mid') {
     let base = String(name || fallback).trim();
@@ -1025,8 +1208,10 @@ function shouldExportByRecLayer(list) {
     return list.some((e) => e.recLayer != null || (e.jianpuLane && String(e.jianpuLane).startsWith('layer-')));
 }
 
-export function toMidiBytes() {
-    const list = recordingExportEvents();
+export function toMidiBytes(exportOpts = {}) {
+    let list = recordingExportEvents();
+    const muted = exportOpts.mutedTrackIds;
+    if (muted?.size) list = filterEventsForMidiExport(list, muted);
     if (shouldExportByRecLayer(list)) {
         return toMidiBytesByRecLayer(list);
     }
@@ -1235,6 +1420,28 @@ export function parseMidi(buffer) {
     return out;
 }
 
+/** 丢弃全部录制/导入数据，回到空工程（不自动开始录） */
+export function clearPerformanceSession() {
+    stopPlayback();
+    clearPerformanceSlots();
+    clearOverdubMasterClock();
+    if (capturing) {
+        capturing = false;
+        captureAppend = false;
+        held.clear();
+    }
+    clearLayerFrameworkState();
+    setMonitorChannel(null);
+    events = [];
+    currentCaptureLayer = 0;
+    importedSmfMultiTrack = false;
+    lastProgram.clear();
+    seq = 0;
+    endPlaybackProgramGuards();
+    playbackSmfTapeActive = false;
+    syncFrozenFromEvents([]);
+}
+
 export function loadPerformance(list) {
     stopPlayback();
     clearPerformanceSlots();
@@ -1245,7 +1452,8 @@ export function loadPerformance(list) {
         lastProgram.clear();
     }
     const cleaned = dedupeCoincidentNoteOns(list || []);
-    events = cleaned.map((e, i) => ({ ...e, ord: i }));
+    const normalized = normalizeSmfTracksAfterImport(cleaned);
+    events = normalized.map((e, i) => ({ ...e, ord: i }));
     alignNoteChannelsToLayerPatches(events);
     const trks = new Set(events.map((e) => e.trk).filter((t) => t != null));
     importedSmfMultiTrack = trks.size > 1;
@@ -1323,6 +1531,7 @@ export function stopPlayback(noteOff) {
     playClockPaused = 0;
     playClockPauseStart = 0;
     endPlaybackProgramGuards();
+    playbackSmfTapeActive = false;
     return was;
 }
 
@@ -1345,8 +1554,12 @@ export function playPerformance(sink, onDone, opts = {}) {
     activePlayLoop = loopPlay;
     playLoopLengthMs = loopPlay ? playbackLoopLengthMs(list) : 0;
     if (loopPlay && playLoopLengthMs > 0) {
-        const skipLayer = isOverdubCapturing() ? currentCaptureLayer : -1;
-        list = expandLayerTiledPlayback(list, playLoopLengthMs, skipLayer);
+        const skipIdx = isOverdubCapturing() ? currentCaptureLayer : -1;
+        if (listUsesRecordingLayers(list)) {
+            list = expandLayerTiledPlayback(list, playLoopLengthMs, skipIdx);
+        } else if (list.some((e) => e.trk != null)) {
+            list = expandSmfTrkTiledPlayback(list, playLoopLengthMs, skipIdx);
+        }
     }
     if (isOverdubCapturing() && loopPlay) {
         overdubLoopLengthMs = playbackLoopLengthMs(playbackSlot || base);
@@ -1356,7 +1569,8 @@ export function playPerformance(sink, onDone, opts = {}) {
         overdubLoopLengthMs = 0;
     }
     if (isOverdubCapturing()) syncOverdubMasterBeforePlay();
-    if (!recordingPlaybackLikeSmf(base)) beginPlaybackProgramGuards(base);
+    playbackSmfTapeActive = recordingPlaybackLikeSmf(base);
+    if (!playbackSmfTapeActive) beginPlaybackProgramGuards(base);
     playing = true;
     const gen = ++playGen;
     suppress = true;
@@ -1394,6 +1608,7 @@ export function playPerformance(sink, onDone, opts = {}) {
         }
         suppress = false;
         endPlaybackProgramGuards();
+        playbackSmfTapeActive = false;
         if (onDone) onDone();
     };
     const step = () => {
@@ -1450,8 +1665,8 @@ export function playPerformance(sink, onDone, opts = {}) {
     step();
 }
 
-export function midiFileBase64() {
-    const bytes = toMidiBytes();
+export function midiFileBase64(exportOpts) {
+    const bytes = toMidiBytes(exportOpts);
     let bin = '';
     const chunk = 0x8000;
     for (let i = 0; i < bytes.length; i += chunk) {

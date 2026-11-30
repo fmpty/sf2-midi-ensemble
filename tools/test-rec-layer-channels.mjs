@@ -92,6 +92,64 @@ assert(recordingPlaybackLikeSmf(dual), '停录后应按 SMF 磁带回放');
 const drumEv = dual.find((e) => e.recLayer === 0 && e.type === 0x90);
 assert(drumEv?.trk === 0 && drumEv?.ch === GM_DRUM_CHANNEL, '鼓轨 trk0/ch9');
 
+console.log('--- SMF 时间线：新轨事件须带 trk（与导入多轨简谱 t-N 一致）---');
+const slot = dual.filter((e) => e.recLayer <= 0);
+const overdubEvents = dual.concat([
+    { ms: 500, live: true, ch: 0, type: 0x90, a: 60, b: 90, recLayer: 1, trk: 1, ord: 99 },
+]);
+assert(recordingPlaybackLikeSmf(slot), '伴奏槽（已停录轨）应按 SMF 播');
+assert(recordingPlaybackLikeSmf(overdubEvents), '边录边播时新轨也应有 trk');
+
+console.log('--- 导出再导入：叠录简谱须按 t-N 取音符（非 layer-N）---');
+const {
+    loadPerformance,
+    getPerformanceEvents,
+    jianpuPreferSmfTracks,
+    summarizePerformanceTracks,
+    buildPageTrackNotesMap,
+} = await import('../src/renderer/performance-midi.js');
+loadPerformance([
+    { ms: 0, trk: 0, trkName: '鼓', type: 0x90, a: 38, b: 100, ch: 9, ord: 0 },
+    { ms: 50, trk: 1, trkName: '钢琴', type: 0x90, a: 60, b: 90, ch: 1, ord: 1 },
+]);
+assert(jianpuPreferSmfTracks(getPerformanceEvents()), '导入多轨应走 SMF 简谱');
+const impTracks = summarizePerformanceTracks(getPerformanceEvents());
+const pageMap = buildPageTrackNotesMap(getPerformanceEvents(), impTracks, 0, 120000);
+assert((pageMap.get('t-0')?.length || 0) > 0, 't-0 简谱应有鼓音符');
+assert((pageMap.get('t-1')?.length || 0) > 0, 't-1 简谱应有钢琴音符');
+const reappend = getPerformanceEvents().concat([
+    { ms: 100, trk: 2, recLayer: 2, type: 0xc0, a: 0, b: 0, ch: 2, ord: 2 },
+]);
+const tr2 = summarizePerformanceTracks(reappend);
+const page2 = buildPageTrackNotesMap(reappend, tr2, 0, 120000);
+assert((page2.get('t-0')?.length || 0) > 0, '追加录制时旧轨 t-0 仍应可见');
+
+console.log('--- 外部单轨多通道：导入后应按通道拆 trk ---');
+const type0ish = [
+    { ms: 0, trk: 0, type: 0x90, a: 38, b: 100, ch: 9, ord: 0 },
+    { ms: 50, trk: 0, type: 0x90, a: 60, b: 90, ch: 1, ord: 1 },
+    { ms: 80, trk: 0, type: 0x90, a: 64, b: 80, ch: 2, ord: 2 },
+];
+loadPerformance(type0ish);
+const split = getPerformanceEvents();
+const trkSet = new Set(split.filter((e) => e.type === 0x90).map((e) => e.trk | 0));
+assert(trkSet.size === 3, `应拆成 3 轨，得 ${trkSet.size}`);
+const splitMeta = summarizePerformanceTracks(split);
+assert(splitMeta.length === 3, '简谱 meta 应有 3 轨');
+
+console.log('--- SMF 鼓轨循环：t-0 应有 loopTile 周期 ---');
+const {
+    computeJianpuLoopTilePeriods,
+} = await import('../src/renderer/performance-midi.js');
+const drumLoop = [
+    { ms: 0, trk: 0, type: 0x90, a: 38, b: 100, ch: 9, ord: 0 },
+    { ms: 200, trk: 1, type: 0x90, a: 60, b: 90, ch: 1, ord: 1 },
+];
+const meta = summarizePerformanceTracks(drumLoop);
+const tiles = computeJianpuLoopTilePeriods(drumLoop, meta, null);
+assert(tiles.has('t-0'), '鼓轨 t-0 应有循环周期');
+assert((tiles.get('t-0') | 0) >= 320, '鼓轨周期应含 pattern 长度');
+
 console.log('--- 旧 restoreLayerTapeOnEngine 源码条件（7b8bcc2，非推测）---');
 /** @returns {boolean} 是否会跳过 applyPatch */
 function oldWouldSkipRestore(patchCh, monitorCh) {

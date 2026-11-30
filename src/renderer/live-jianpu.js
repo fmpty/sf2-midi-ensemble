@@ -1118,6 +1118,11 @@ export class LiveJianpuPanel {
         return this.mutedTracks.size > 0;
     }
 
+    /** 导出 MIDI 时跳过这些轨（与导入曲「点轨名静音」同一套 id，如 t-0、layer-0） */
+    getMutedTrackIds() {
+        return new Set(this.mutedTracks);
+    }
+
     isTrackMuted(trackId) {
         return !!(trackId && this.mutedTracks.has(trackId));
     }
@@ -1233,7 +1238,7 @@ export class LiveJianpuPanel {
 
         if (!this._scoreCtx || this._scoreCtx.gen !== this._loadGen || enteringFromStatic) {
             const gen = ++this._loadGen;
-            this.mutedTracks.clear();
+            if (!opts.preserveTrackMutes) this.mutedTracks.clear();
             this.laneEls.clear();
             this.lanesHost.innerHTML = '';
             this._trackPage = 0;
