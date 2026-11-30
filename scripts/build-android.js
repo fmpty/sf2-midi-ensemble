@@ -1,7 +1,7 @@
 /**
  * 构建 Android APK。
  * - JDK 21 → .tools/jdk21
- * - Android SDK / NDK → .tools/android-sdk（可用 ANDROID_HOME 覆盖）
+ * - Android SDK：优先本机 %LOCALAPPDATA%\\Android\\Sdk；无则才下到 .tools/android-sdk
  * - Gradle 缓存 → .tools/gradle-user-home
  * - 使用镜像 init script 加速依赖下载
  * - 产出 android/app/build/outputs/apk/debug/sf2-midi-ensemble-<version>-debug.apk
@@ -9,7 +9,12 @@
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { SDK_DIR, GRADLE_USER_HOME, resolveAndroidSdk } = require('./android-env');
+const {
+    SDK_DIR,
+    GRADLE_USER_HOME,
+    resolveAndroidSdk,
+    discoverSystemAndroidSdk,
+} = require('./android-env');
 const { downloadToFile } = require('./net-download');
 
 const ROOT = path.join(__dirname, '..');
@@ -133,11 +138,19 @@ function prepareAndroidProject(sdk) {
         console.error('缺少 android 工程，请先执行：npx cap add android');
         process.exit(1);
     }
-    if (!process.env.ANDROID_HOME && !process.env.ANDROID_SDK_ROOT) {
+    const systemSdk = discoverSystemAndroidSdk();
+    if (systemSdk) {
+        process.env.ANDROID_HOME = systemSdk;
+        process.env.ANDROID_SDK_ROOT = systemSdk;
+        console.log(`使用本机 Android SDK：${systemSdk}`);
+    } else if (!process.env.ANDROID_HOME && !process.env.ANDROID_SDK_ROOT) {
         process.env.ANDROID_HOME = SDK_DIR;
         process.env.ANDROID_SDK_ROOT = SDK_DIR;
     }
-    {
+    const sdkPath = resolveAndroidSdk();
+    const useBundledSdk = path.resolve(sdkPath) === path.resolve(SDK_DIR);
+    if (useBundledSdk) {
+        console.log('未检测到本机 SDK，将使用项目内 .tools/android-sdk（首次约 1–3 GB，见 ensure-android-sdk）');
         const ensureSdk = path.join(ROOT, 'scripts', 'ensure-android-sdk.js');
         console.log(`> node ${path.relative(ROOT, ensureSdk)}`);
         const sdkRun = spawnSync(process.execPath, [ensureSdk], {
@@ -147,11 +160,12 @@ function prepareAndroidProject(sdk) {
             env: {
                 ...process.env,
                 JAVA_HOME: javaHome,
+                ANDROID_HOME: SDK_DIR,
+                ANDROID_SDK_ROOT: SDK_DIR,
             },
         });
         if (sdkRun.status !== 0) process.exit(sdkRun.status || 1);
     }
-    const sdkPath = resolveAndroidSdk();
     prepareAndroidProject(sdkPath);
     {
         const ensureNdk = path.join(ROOT, 'scripts', 'ensure-ndk.js');
