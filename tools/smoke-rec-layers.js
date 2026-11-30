@@ -90,6 +90,12 @@ app.whenReady().then(async () => {
         const layer0 = snap.find((s) => s.layer === 0);
         const layer1 = snap.find((s) => s.layer === 1);
         const ok = !!(layer0 && layer0.drum && layer1 && !layer1.drum && layer0.ch !== layer1.ch);
+        const noteChOk = all.every((e) => {
+            if (e.type !== 0x90 && e.type !== 0x80) return true;
+            if (e.recLayer == null) return true;
+            const want = (e.recLayer === 0 ? layer0 : layer1)?.ch;
+            return want == null || (e.ch | 0) === (want | 0);
+        });
 
         const progCalls = [];
         const origPc = ens.engine.programChange?.bind(ens.engine);
@@ -118,12 +124,15 @@ app.whenReady().then(async () => {
             layer1Ch: layer1?.ch,
             progCalls: progCalls.slice(0, 12),
             eventCount: all.length,
+            noteChOk,
         };
     })()`);
 
     log('RESULT ' + JSON.stringify(result, null, 2));
     if (result.ok) log('PASS 鼓层/钢琴层 Program 与通道分离');
     else log('FAIL 层乐器快照异常');
+    if (result.noteChOk) log('PASS 音符通道与层 Program 通道一致');
+    else log('FAIL 音符通道未对齐层 patch');
 
     if (result.progCalls?.length >= 2) {
         const drumPc = result.progCalls.some((p) => p.isDrum);

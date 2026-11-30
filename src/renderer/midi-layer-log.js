@@ -1,8 +1,17 @@
-/** 分层诊断（与 [MIDI scan] 同前缀，adb 只筛 [MIDI scan] 即可看到 L1–L6） */
+/** 叠录排障：控制台执行 localStorage.setItem('midi-layer-debug','1') 后刷新 */
 
-export const MIDI_LAYER_LOG_REV = 'layer-v5-sync-pc';
+export const MIDI_LAYER_LOG_REV = 'rec-layers';
+
+function layerLogEnabled() {
+    try {
+        return localStorage.getItem('midi-layer-debug') === '1';
+    } catch {
+        return false;
+    }
+}
 
 export function midiLayerLog(layer, message, detail) {
+    if (!layerLogEnabled()) return '';
     let extra = '';
     if (detail !== undefined) {
         try {

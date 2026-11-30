@@ -212,12 +212,13 @@ function prepareAndroidProject() {
             console.error('\n错误：boot.js 不含 refreshList，Web  bundle 过旧。');
             process.exit(1);
         }
-        if (!bootText.includes('layer-v5-sync-pc')) {
-            console.warn('\n警告：boot.js 不含 layer-v5-sync-pc，可能仍是旧 Web 资源。请确认 F6 无报错。');
+        const hasRecLayers = bootText.includes('planLayerStart') || bootText.includes('recording-layers');
+        if (!hasRecLayers) {
+            console.warn('\n警告：boot.js 不含多轨叠录 bundle，可能仍是旧 Web 资源。');
         } else if (expect && !bootText.includes(expect.slice(0, 10))) {
             console.warn(`\n警告：boot.js 与本次 midi-build-id (${expect}) 可能不一致。`);
         } else {
-            console.log(`\nWeb  bundle OK（boot.js 含 refreshList + layer-v5-sync-pc${expect ? `, build ${expect}` : ''}）`);
+            console.log(`\nWeb bundle OK（多轨录制 + refreshList${expect ? `, build ${expect}` : ''}）`);
         }
     }
 

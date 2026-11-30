@@ -378,7 +378,7 @@ export function installPerformanceCapture(engine) {
             const status = bytes[off] | 0;
             if (status < 0xf0) {
                 const type = status & 0xf0;
-                const ch = status & 0x0f;
+                const ch = liveCaptureChannel(status & 0x0f);
                 if (type === 0xb0 && bytes.length >= 3) {
                     push({ ms: nowMs(), live: true, ch, type, a: bytes[1] & 127, b: bytes[2] & 127 });
                 } else if (type === 0xe0 && bytes.length >= 3) {
@@ -558,7 +558,7 @@ export function summarizeRecordingLayers(events) {
                 recLayer: L,
                 name: recordingLayerTrackName(L, list),
                 noteOns: 0,
-                ch: e.ch | 0,
+                ch: patch?.ready ? (patch.ch | 0) : (e.ch | 0),
                 isDrum: !!(patch?.ready && patch.drum),
             });
         }
@@ -1322,7 +1322,8 @@ export function playPerformance(sink, onDone, opts = {}) {
     const loopPlay = !!opts.loop;
     if (playing) stopPlayback();
     const base = playbackSlot ? playbackSlot.slice() : events.slice();
-    let list = base.sort((a, b) => a.ms - b.ms || a.ord - b.ord);
+    alignNoteChannelsToLayerPatches(base);
+    let list = base.slice().sort((a, b) => a.ms - b.ms || a.ord - b.ord);
     if (!list.length) {
         if (onDone) onDone();
         return;
@@ -1389,14 +1390,15 @@ export function playPerformance(sink, onDone, opts = {}) {
         while (i < list.length && list[i].ms <= elapsed + 2 && burst < PLAY_EVENTS_PER_STEP) {
             burst++;
             const e = list[i++];
+            const playCh = playbackChannelForEvent(e);
             if (e.type === 0xb0 && (e.a === 0 || e.a === 32)) {
-                const bank = banks.get(e.ch) || { msb: 0, lsb: 0 };
+                const bank = banks.get(playCh) || { msb: 0, lsb: 0 };
                 if (e.a === 0) bank.msb = e.b;
                 else bank.lsb = e.b;
-                banks.set(e.ch, bank);
+                banks.set(playCh, bank);
             }
             if (e.type === 0x90 && e.b > 0) {
-                const ch = e.ch | 0;
+                const ch = playCh;
                 const note = e.a | 0;
                 const held = playNotes.some((n) => n.ch === ch && n.note === note);
                 if (held) {
@@ -1405,14 +1407,14 @@ export function playPerformance(sink, onDone, opts = {}) {
                     if (noteAudible(e)) {
                         playNotes.push({ ch, note, trk: e.trk, drum: e.drum });
                     }
-                    const bank = banks.get(e.ch) || { msb: 0, lsb: 0 };
+                    const bank = banks.get(playCh) || { msb: 0, lsb: 0 };
                     sink({ ...e, bank });
                 }
             } else {
                 if (e.type === 0x80 || (e.type === 0x90 && e.b === 0)) {
-                    playNotes = playNotes.filter((n) => n.ch !== e.ch || n.note !== e.a);
+                    playNotes = playNotes.filter((n) => n.ch !== playCh || n.note !== e.a);
                 }
-                const bank = banks.get(e.ch) || { msb: 0, lsb: 0 };
+                const bank = banks.get(playCh) || { msb: 0, lsb: 0 };
                 sink({ ...e, bank });
             }
         }

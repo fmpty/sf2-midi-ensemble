@@ -1,12 +1,4 @@
-/**
- * 逐轨叠录框架（一层 = 一条 SMF 轨）
- *
- * 规则：
- * 1. 开录瞬间 snapshotInstrument(route) → 该层唯一音色真相（与之后 UI 无关）
- * 2. 每层独占 MIDI 通道（鼓优先 GM 通道 10 / ch9）
- * 3. 播放 / 导出只读事件 + snapshot；UI 路由只服务「正在录的层」的 monitorChannel
- * 4. 已录层通道禁止被 applyAllRoutes 覆盖（见 layer-engine-sync.js）
- */
+/** 逐轨叠录：每层冻结音色与 MIDI 通道，播放/导出只认层内 Program，UI 只改正在录的一层。 */
 import { drumKitChinese, GM_PROGRAMS } from './gm.js';
 
 export const GM_DRUM_CHANNEL = 9;

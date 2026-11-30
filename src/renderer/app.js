@@ -2104,7 +2104,7 @@ function bindPerformance() {
                 syncAllEngineRoutes();
                 liveJianpu?.resetPlaybackCursor({ skipRender: true });
                 refreshJianpuScore({ live: true });
-                log('追加录制新轨（不自动播放）；需要跟伴奏请点「播放并录制」', 'info');
+                log('已加新轨（不播伴奏）；跟拍请用「播放并录制」', 'info');
             } else {
                 startRecording(routes);
                 liveJianpu?.resetPlaybackCursor({ skipRender: true });
@@ -2174,11 +2174,8 @@ function bindPerformance() {
             liveJianpu?.resetPlaybackCursor({ skipRender: true });
             refreshJianpuScore({ live: true });
             const loop = performancePlayLoopOn();
-            if (loop) {
-                log('播放并录制：循环=伴奏从头反复；当前新轨按圈铺开（周期取已录层最长）', 'info');
-            } else {
-                log('播放并录制：播完可继续录，也可再点播放', 'info');
-            }
+            if (loop) log('播放并录制（循环伴奏）', 'info');
+            else log('播放并录制', 'info');
             startPlaybackSession('播放结束');
         });
     }
