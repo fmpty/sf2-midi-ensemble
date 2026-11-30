@@ -123,28 +123,18 @@ function appendNotesToEvent(ev, notes, durKey, tonic, routeForChannel, dense) {
     }
     if (sorted.length === 1) {
         const e = sorted[0];
-        const route = routeForChannel(e.ch | 0, e.drum);
-        if (route.isDrum || e.drum) {
-            const txt = DRUM_NOTES[e.a | 0] || String(e.a | 0);
-            ev.appendChild(buildNoteEl(null, durKey, { drum: true, drumText: txt }));
-        } else {
-            const midi = (e.a | 0) + (route.transpose || 0);
-            ev.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
-        }
+        const route = routeForChannel(e.ch | 0, false);
+        const midi = (e.a | 0) + ((e.drum || route.isDrum) ? 0 : (route.transpose || 0));
+        ev.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
         return;
     }
     const chord = document.createElement('span');
     chord.className = 'jp-chord';
     if (sorted.length >= DENSE_CHORD_N) chord.classList.add('jp-chord-dense');
     for (const e of sorted) {
-        const route = routeForChannel(e.ch | 0, e.drum);
-        const midi = (e.a | 0) + (route.transpose || 0);
-        if (route.isDrum || e.drum) {
-            const txt = DRUM_NOTES[e.a | 0] || String(e.a | 0);
-            chord.appendChild(buildNoteEl(null, durKey, { drum: true, drumText: txt }));
-        } else {
-            chord.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
-        }
+        const route = routeForChannel(e.ch | 0, false);
+        const midi = (e.a | 0) + ((e.drum || route.isDrum) ? 0 : (route.transpose || 0));
+        chord.appendChild(buildNoteEl(glyph(midi, tonic), durKey));
     }
     ev.appendChild(chord);
 }
@@ -509,7 +499,7 @@ function ensurePageNotesForMeasures(ctx, miStart, miEnd) {
 }
 
 function trackTonicFromNotes(notes) {
-    const mel = (notes || []).filter((e) => !e.drum && (e.ch | 0) !== 9).map((e) => e.a | 0);
+    const mel = (notes || []).map((e) => e.a | 0);
     return mel.length ? guessKey(mel) : 0;
 }
 

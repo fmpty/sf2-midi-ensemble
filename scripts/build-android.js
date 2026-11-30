@@ -34,6 +34,37 @@ function run(cmd, args, opts = {}) {
     return r.status === 0;
 }
 
+function normalizeJavaToolOptions() {
+    const toolOpts = '-Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US';
+    const prev = (process.env.JAVA_TOOL_OPTIONS || '').trim();
+    if (!prev) return toolOpts;
+    if (prev.includes('file.encoding=UTF-8')) return prev;
+    return `${prev} ${toolOpts}`;
+}
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function killGradleJavaProcesses() {
+    if (process.platform !== 'win32') return;
+    const ps = "Get-CimInstance Win32_Process -Filter \"Name='java.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gradle' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+    spawnSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'ignore', shell: true });
+}
+
+/** Windows 上残留 Gradle java + FileLock UDP 占满会导致 BindException */
+async function releaseGradleLocks(androidDir, javaHome) {
+    console.log('> 释放 Gradle 文件锁（结束残留 gradle 进程 → --stop → 再扫一次）');
+    killGradleJavaProcesses();
+    await sleepMs(800);
+    spawnSync(path.join(androidDir, 'gradlew.bat'), ['--stop'], {
+        cwd: androidDir,
+        shell: true,
+        env: { ...process.env, JAVA_HOME: javaHome, JAVA_TOOL_OPTIONS: normalizeJavaToolOptions() },
+        stdio: 'ignore',
+    });
+    killGradleJavaProcesses();
+    await sleepMs(1200);
+}
+
 function findJavaExe(dir, depth = 2) {
     if (!fs.existsSync(dir)) return null;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -142,6 +173,8 @@ function prepareAndroidProject() {
         if (ndkRun.status !== 0) process.exit(ndkRun.status || 1);
     }
 
+    await releaseGradleLocks(androidDir, javaHome);
+
     const args = [
         path.join(androidDir, 'gradlew.bat'),
         ':app:assembleDebug',
@@ -149,9 +182,7 @@ function prepareAndroidProject() {
         '--no-problems-report',
         '--init-script', path.join(ROOT, 'scripts', 'gradle-mirrors.gradle'),
     ];
-    const toolOpts = '-Dfile.encoding=UTF-8 -Duser.language=en -Duser.country=US';
-    const prevTool = process.env.JAVA_TOOL_OPTIONS || '';
-    const javaToolOptions = prevTool ? `${prevTool} ${toolOpts}` : toolOpts;
+    const javaToolOptions = normalizeJavaToolOptions();
     const ok = run(args[0], args.slice(1), {
         cwd: androidDir,
         env: {
@@ -181,12 +212,12 @@ function prepareAndroidProject() {
             console.error('\n错误：boot.js 不含 refreshList，Web  bundle 过旧。');
             process.exit(1);
         }
-        if (!bootText.includes('layer-v3-trace')) {
-            console.warn('\n警告：boot.js 不含 layer-v3-trace，可能仍是旧 Web 资源。请确认 F6 无报错。');
+        if (!bootText.includes('layer-v5-sync-pc')) {
+            console.warn('\n警告：boot.js 不含 layer-v5-sync-pc，可能仍是旧 Web 资源。请确认 F6 无报错。');
         } else if (expect && !bootText.includes(expect.slice(0, 10))) {
             console.warn(`\n警告：boot.js 与本次 midi-build-id (${expect}) 可能不一致。`);
         } else {
-            console.log(`\nWeb  bundle OK（boot.js 含 refreshList + layer-v3-trace${expect ? `, build ${expect}` : ''}）`);
+            console.log(`\nWeb  bundle OK（boot.js 含 refreshList + layer-v5-sync-pc${expect ? `, build ${expect}` : ''}）`);
         }
     }
 

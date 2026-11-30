@@ -52,7 +52,17 @@ import {
     onPlaybackVisibility,
     enterPlaybackSink,
     leavePlaybackSink,
+    takePlaybackLayerProgramForNote,
+    playbackChannelForEvent,
+    skipTapeProgramChangeDuringPlayback,
+    markPlaybackProgramApplied,
+    markPlaybackProgramFromEvent,
+    setLiveRouteProgramHook,
+    overdubLiveCaptureChannel,
+    invalidatePlaybackProgramOnChannel,
+    recordingLayerProgramSnapshot,
 } from './performance-midi.js';
+import { restoreLayerTapeOnEngine, shouldApplyUiRouteToEngine } from './layer-engine-sync.js';
 import {
     dedupeDevices,
     deviceMac,
@@ -289,12 +299,86 @@ function effectiveMuted(route) {
     return route.muted || (anySolo && !route.solo);
 }
 
+function routeForChannel(ch) {
+    const c = ch | 0;
+    for (const key of state.order) {
+        const r = state.routes[key];
+        if (r && (r.channel | 0) === c) return r;
+    }
+    return null;
+}
+
+function primaryInputRoute() {
+    for (const key of state.order) {
+        const r = state.routes[key];
+        if (r && r.enabled !== false && (r.kind === 'midi' || r.kind === 'virtual')) return r;
+    }
+    return null;
+}
+
+/**
+ * 已录层音色写死在 MIDI 里；UI 改「钢琴/鼓」只改下一条要录的轨。
+ * 任意动过路由合成器后，把除「正在录的通道」外的已录层 Program 全部写回。
+ */
+function restoreRecordedLayerProgramsOnEngine() {
+    if (!engine?.started || !hasPerformance()) return;
+    if (isCapturing() && !isOverdubCapturing()) return;
+    restoreLayerTapeOnEngine(getPerformanceEvents(), applyRecordedProgramPatch, { skipMonitor: true });
+}
+
+function syncEngineProgramForChannel(ch) {
+    const c = ch | 0;
+    if (isOverdubCapturing()) {
+        const mon = overdubLiveCaptureChannel();
+        if (mon != null && c !== mon) {
+            restoreRecordedLayerProgramsOnEngine();
+            return;
+        }
+    }
+    const route = routeForChannel(c) || primaryInputRoute();
+    if (!route || !engine?.started) return;
+    route.muted = effectiveMuted(route);
+    if (isOverdubCapturing()) {
+        midiLayerLog('L7-rec', 'syncMonitorRoute', {
+            ch: c,
+            drum: !!route.isDrum,
+            prog: route.isDrum ? route.drumProgram : route.program,
+        });
+    }
+    engine.applyRoute({ ...route, channel: c });
+    invalidatePlaybackProgramOnChannel(c);
+    if (!isPlaying()) restoreRecordedLayerProgramsOnEngine();
+}
+
+function syncAllEngineRoutes() {
+    if (isOverdubCapturing()) {
+        const cap = overdubLiveCaptureChannel();
+        if (cap != null) {
+            syncEngineProgramForChannel(cap);
+            return;
+        }
+    }
+    for (const key of state.order) {
+        const r = state.routes[key];
+        if (r && r.enabled !== false) syncEngineProgramForChannel(r.channel);
+    }
+}
+
 function applyRoute(route) {
     if (!engine.started) return;
     route.muted = effectiveMuted(route);
+    captureRouteProgram(route);
+    if (isOverdubCapturing()) {
+        const cap = overdubLiveCaptureChannel();
+        if (!shouldApplyUiRouteToEngine(route, { overdub: true, monitorCh: cap })) {
+            pushRoutesToNative();
+            restoreRecordedLayerProgramsOnEngine();
+            return;
+        }
+    }
     engine.applyRoute(route);
     pushRoutesToNative();
-    captureRouteProgram(route);
+    if (!isPlaying()) restoreRecordedLayerProgramsOnEngine();
 }
 
 /** 原生合成时把路由表下发给原生层，MIDI 插件据此直接发声（不绕 WebView） */
@@ -311,8 +395,33 @@ function pushRoutesToNative() {
     }, 60);
 }
 
+/** 播放结束或叠录中：不再用 UI 路由盖掉已录轨通道 */
+function reconcileEngineAfterPlayback() {
+    if (!engine?.started) return;
+    if (isOverdubCapturing() || (hasPerformance() && isCapturing())) {
+        restoreRecordedLayerProgramsOnEngine();
+        if (isOverdubCapturing()) syncAllEngineRoutes();
+        pushRoutesToNative();
+        return;
+    }
+    applyAllRoutes();
+}
+
 function applyAllRoutes() {
-    for (const r of Object.values(state.routes)) applyRoute(r);
+    if (!engine.started) return;
+    if (isOverdubCapturing()) {
+        restoreRecordedLayerProgramsOnEngine();
+        syncAllEngineRoutes();
+        pushRoutesToNative();
+        return;
+    }
+    for (const r of Object.values(state.routes)) {
+        if (!r) continue;
+        r.muted = effectiveMuted(r);
+        engine.applyRoute(r);
+    }
+    pushRoutesToNative();
+    restoreRecordedLayerProgramsOnEngine();
 }
 
 /* ------------------------------ 设备同步 ------------------------------ */
@@ -1727,7 +1836,7 @@ function abortPerformancePlayback() {
     try {
         if (engine?.started && typeof engine.stopAll === 'function') engine.stopAll();
     } catch { /* 忽略 */ }
-    applyAllRoutes();
+    reconcileEngineAfterPlayback();
 }
 
 /** 只缩放播放音符的力度，不写总音量，也不写通道音量 */
@@ -1743,29 +1852,94 @@ function playbackVelocity(value) {
     return Math.max(0, Math.min(127, vel));
 }
 
+function applyRecordedProgramPatch(ch, patch, { via = 'tape' } = {}) {
+    if (!engine || !patch?.ready) return;
+    const c = ch | 0;
+    const bank = ((patch.msb & 127) << 7) | (patch.lsb & 127);
+    const prog = patch.program & 127;
+    if (engine?.native) {
+        const bridge = nativePianoBridge();
+        if (bridge?.setChannelProgram) {
+            if (isOverdubCapturing() || isPlaying()) {
+                midiLayerLog('L7-rec', 'applyTapePatchSync', {
+                    via,
+                    ch: c,
+                    drum: !!patch.drum,
+                    prog,
+                    mon: overdubLiveCaptureChannel(),
+                });
+            }
+            bridge.setChannelProgram(c, prog, !!patch.drum, bank);
+            markPlaybackProgramApplied(c, patch);
+            return;
+        }
+    }
+    if (isOverdubCapturing() || isPlaying()) {
+        midiLayerLog('L7-rec', 'applyTapePatchAsync', {
+            via,
+            ch: c,
+            drum: !!patch.drum,
+            prog,
+            mon: overdubLiveCaptureChannel(),
+        });
+    }
+    if (typeof engine.applyRoute === 'function') {
+        engine.applyRoute({
+            channel: c,
+            program: patch.drum ? 0 : (patch.program & 127),
+            drumProgram: patch.program & 127,
+            isDrum: !!patch.drum,
+            bankMSB: patch.msb & 127,
+            bankLSB: patch.lsb & 127,
+            volume: 1,
+            pan: 0,
+            reverb: 0.3,
+            chorus: 0.15,
+            transpose: 0,
+            muted: false,
+        });
+    } else if (typeof engine.programChange === 'function') {
+        if (typeof engine.controllerChange === 'function') {
+            engine.controllerChange(c, 0, patch.msb & 127);
+            engine.controllerChange(c, 32, patch.lsb & 127);
+        }
+        engine.programChange(c, prog, !!patch.drum, bank);
+    }
+    markPlaybackProgramApplied(c, patch);
+}
+
 function performRecordedEvent(e) {
     if (!engine || !engine.started) return;
-    const ch = e.ch | 0;
     const trackMuted = isPlaybackMutedForEvent(e);
     enterPlaybackSink();
     try {
         if (e.type === 0x90 && e.b > 0) {
+            const layerProg = takePlaybackLayerProgramForNote(e);
+            const noteCh = playbackChannelForEvent(e);
+            if (layerProg?.patch?.ready) {
+                applyRecordedProgramPatch(layerProg.ch, layerProg.patch, { via: 'noteOn' });
+            } else if ((e.ch | 0) !== noteCh) {
+                midiLayerLog('L7-rec', 'noteChFix', { evCh: e.ch | 0, playCh: noteCh, layer: e.recLayer });
+            }
             const vel = playbackVelocity(e.b);
             if (!trackMuted) {
-                engine.noteOff(ch, e.a);
-                if (vel > 0) engine.noteOn(ch, e.a, vel);
+                engine.noteOff(noteCh, e.a);
+                if (vel > 0) engine.noteOn(noteCh, e.a, vel);
             }
         } else if (e.type === 0x80 || (e.type === 0x90 && e.b === 0)) {
             // 无论练习轨是否静音，都要 Off，避免与合成器状态脱节
-            engine.noteOff(ch, e.a);
+            engine.noteOff(playbackChannelForEvent(e), e.a);
+        } else if (e.type === 0xc0 && skipTapeProgramChangeDuringPlayback(e)) {
+            return;
         } else if (e.type === 0xb0 && typeof engine.controllerChange === 'function') {
             if (e.a === 7 || e.a === 11) return;
-            engine.controllerChange(ch, e.a, e.b);
+            engine.controllerChange(playbackChannelForEvent(e), e.a, e.b);
         } else if (e.type === 0xe0 && typeof engine.pitchWheel === 'function') {
-            engine.pitchWheel(ch, ((e.b & 127) << 7) | (e.a & 127));
+            engine.pitchWheel(playbackChannelForEvent(e), ((e.b & 127) << 7) | (e.a & 127));
         } else if (e.type === 0xc0 && typeof engine.programChange === 'function') {
             const bank = ((e.bank?.msb & 127) << 7) | (e.bank?.lsb & 127);
-            engine.programChange(ch, e.a, !!e.drum, bank);
+            engine.programChange(playbackChannelForEvent(e), e.a, !!e.drum, bank);
+            markPlaybackProgramFromEvent(e, e.bank?.msb ?? 0, e.bank?.lsb ?? 0);
         }
     } finally {
         leavePlaybackSink();
@@ -1907,6 +2081,7 @@ function bindPerformance() {
         if (isCapturing()) {
             const wasOverdub = isOverdubCapturing();
             stopRecording();
+            restoreRecordedLayerProgramsOnEngine();
             if (wasOverdub && isPlaying()) abortPerformancePlayback();
             if (jianpuLiveRefreshTimer) {
                 clearTimeout(jianpuLiveRefreshTimer);
@@ -1925,6 +2100,8 @@ function bindPerformance() {
             const stack = hasPerformance() && !ev.shiftKey;
             if (stack) {
                 startRecording(routes, { append: true });
+                restoreRecordedLayerProgramsOnEngine();
+                syncAllEngineRoutes();
                 liveJianpu?.resetPlaybackCursor({ skipRender: true });
                 refreshJianpuScore({ live: true });
                 log('追加录制新轨（不自动播放）；需要跟伴奏请点「播放并录制」', 'info');
@@ -1948,12 +2125,14 @@ function bindPerformance() {
     const startPlaybackSession = (logMsg) => {
         const loop = performancePlayLoopOn();
         refreshJianpuScore({ live: isCapturing() });
+        restoreRecordedLayerProgramsOnEngine();
+        if (isOverdubCapturing()) syncAllEngineRoutes();
         showTab('play');
         liveJianpu?.resetPlaybackCursor();
         playPerformance(
             performRecordedEvent,
             () => {
-                applyAllRoutes();
+                reconcileEngineAfterPlayback();
                 if (isOverdubCapturing()) {
                     log('播放已结束，录制仍在进行', 'info');
                     refreshJianpuScore({ live: true });
@@ -1990,6 +2169,8 @@ function bindPerformance() {
             }
             const routes = state.order.map((k) => state.routes[k]).filter(Boolean);
             startRecording(routes, { append: true });
+            restoreRecordedLayerProgramsOnEngine();
+            syncAllEngineRoutes();
             liveJianpu?.resetPlaybackCursor({ skipRender: true });
             refreshJianpuScore({ live: true });
             const loop = performancePlayLoopOn();
@@ -2179,6 +2360,7 @@ export async function startApp() {
 async function main() {
     installNoteLeakGuard(engine, (msg) => log(msg, 'info'));
     installPerformanceCapture(engine);
+    setLiveRouteProgramHook((ch) => syncEngineProgramForChannel(ch));
     const ids = ['btn-start', 'start-overlay', 'status-audio', 'audio-dot', 'master-volume', 'master-volume-val',
         'voice-cap', 'voice-cap-val', 'bank-list', 'bank-count', 'btn-load-bank', 'device-list', 'btn-rescan',
         'btn-reset', 'kbd-toggle', 'piano', 'btn-oct-down', 'btn-oct-up', 'btn-piano-fold',
@@ -2358,7 +2540,27 @@ async function main() {
     });
     setInterval(updateStatus, 500);
     // 便于调试 / 自动化测试
-    window.__ensemble = { engine, hub, vkb, state, pianoActive, pianoPress, pianoRelease, renderPiano, showTab, liveJianpu };
+    window.__ensemble = {
+        engine,
+        hub,
+        vkb,
+        state,
+        pianoActive,
+        pianoPress,
+        pianoRelease,
+        renderPiano,
+        showTab,
+        liveJianpu,
+        applyRoute,
+        performance: {
+            startRecording,
+            stopRecording,
+            getPerformanceEvents,
+            recordingLayerProgramSnapshot,
+            isOverdubCapturing,
+            playPerformance,
+        },
+    };
 }
 
 function camel(id) {

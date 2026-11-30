@@ -3,6 +3,52 @@
  * 多出来的通道（超过 16）写在分轨名称 ch-N 里，本应用导入时能还原。
  */
 import { transformVelocity } from './midi.js';
+import { midiLayerLog, MIDI_LAYER_LOG_REV } from './midi-layer-log.js';
+import {
+    beginPlaybackProgramGuards,
+    captureChannelForLayer,
+    clearLayerFrameworkState,
+    endPlaybackProgramGuards,
+    eventRecLayer,
+    expandLayerTiledPlayback,
+    forEachLayerProgramPatch,
+    invalidatePlaybackProgramOnChannel,
+    layerJianpuId,
+    markPlaybackProgramApplied,
+    markPlaybackProgramFromEvent,
+    planLayerStart,
+    recordingLayerIsDrum,
+    recordingLayerProgramSnapshot,
+    recordingLayerTrackName,
+    setMonitorChannel,
+    getMonitorChannel,
+    stampNoteInstrument,
+    syncFrozenFromEvents,
+    takePlaybackLayerProgramForNote,
+    buildLayerProgramPatches,
+    alignNoteChannelsToLayerPatches,
+    playbackChannelForEvent,
+    skipTapeProgramChangeDuringPlayback,
+} from './recording-layers.js';
+
+export {
+    eventRecLayer,
+    layerJianpuId,
+    beginPlaybackProgramGuards,
+    endPlaybackProgramGuards,
+    takePlaybackLayerProgramForNote,
+    playbackChannelForEvent,
+    skipTapeProgramChangeDuringPlayback,
+    forEachLayerProgramPatch,
+    markPlaybackProgramApplied,
+    markPlaybackProgramFromEvent,
+    invalidatePlaybackProgramOnChannel,
+    recordingLayerProgramSnapshot,
+    recordingLayerTrackName,
+    recordingLayerIsDrum,
+} from './recording-layers.js';
+
+export { getMonitorChannel as overdubLiveCaptureChannel } from './recording-layers.js';
 
 const PPQ = 480;
 const DEFAULT_USPQ = 500000;
@@ -83,7 +129,6 @@ function layerIdFromJianpuTrack(id) {
  */
 export function computeJianpuLoopTilePeriods(events, trackMetas, excludeTrackId = null) {
     const list = resolvedPerformanceList(events);
-    const sync = jianpuLoopTileSyncMs(list);
     const map = new Map();
     for (const t of trackMetas || []) {
         if (excludeTrackId && t.id === excludeTrackId) continue;
@@ -97,7 +142,7 @@ export function computeJianpuLoopTilePeriods(events, trackMetas, excludeTrackId 
             if (ms > ownMax) ownMax = ms;
         }
         if (!ownMax) continue;
-        const period = Math.max(sync, ownMax + 120, LOOP_LEN_MIN_MS);
+        const period = Math.max(ownMax + 120, LOOP_LEN_MIN_MS);
         map.set(t.id, period);
     }
     return map;
@@ -209,15 +254,12 @@ function mergedEventList() {
 function clearPerformanceSlots() {
     playbackSlot = null;
     captureSlot = null;
+    setMonitorChannel(null);
     clearOverdubMasterClock();
 }
 
-export function layerJianpuId(layer) {
-    return `layer-${layer | 0}`;
-}
-
-function eventRecLayer(e) {
-    return e?.recLayer != null ? (e.recLayer | 0) : 0;
+function liveCaptureChannel(ch) {
+    return captureChannelForLayer(currentCaptureLayer, ch);
 }
 
 function maxRecLayerInList(list) {
@@ -269,7 +311,10 @@ function keyOf(ch, note) {
 
 function push(ev) {
     ev.ord = seq++;
-    if (capturing) stampRecLayer(ev);
+    if (capturing) {
+        stampRecLayer(ev);
+        stampNoteInstrument(ev, currentCaptureLayer);
+    }
     if (playbackSlot && captureSlot) {
         captureSlot.push(ev);
         events.push(ev);
@@ -291,6 +336,22 @@ function pushNoteOff(ch, note) {
     push({ ms: nowMs(), live: true, ch: ch | 0, type: 0x80, a: n, b: 0 });
 }
 
+/** 边播边录：按键前先恢复当前路由音色（避免伴奏 Program 盖住新轨） */
+let liveRouteProgramHook = null;
+
+export function setLiveRouteProgramHook(fn) {
+    liveRouteProgramHook = typeof fn === 'function' ? fn : null;
+}
+
+function touchLiveRouteProgram(ch) {
+    if (!isOverdubCapturing() || !liveRouteProgramHook) return;
+    try {
+        liveRouteProgramHook(ch | 0);
+    } catch (_) {
+        /* ignore */
+    }
+}
+
 export function installPerformanceCapture(engine) {
     if (!engine || wrapped.has(engine)) return;
     wrapped.add(engine);
@@ -298,15 +359,18 @@ export function installPerformanceCapture(engine) {
     const noteOff = engine.noteOff.bind(engine);
     const sendMessage = engine.sendMessage.bind(engine);
     engine.noteOn = (ch, n, v) => {
+        const capCh = liveCaptureChannel(ch);
         if (shouldCapture()) {
-            if ((v | 0) > 0) pushNoteOn(ch, n, v);
-            else pushNoteOff(ch, n);
+            touchLiveRouteProgram(capCh);
+            if ((v | 0) > 0) pushNoteOn(capCh, n, v);
+            else pushNoteOff(capCh, n);
         }
-        noteOn(ch, n, v);
+        noteOn(capCh, n, v);
     };
     engine.noteOff = (ch, n) => {
-        if (shouldCapture()) pushNoteOff(ch, n);
-        noteOff(ch, n);
+        const capCh = liveCaptureChannel(ch);
+        if (shouldCapture()) pushNoteOff(capCh, n);
+        noteOff(capCh, n);
     };
     engine.sendMessage = (bytes, offset = 0) => {
         if (shouldCapture() && bytes && bytes.length) {
@@ -338,10 +402,11 @@ export function installPerformanceCapture(engine) {
 /** 原生层已直接发声、没有经过 engine.noteOn 的 MIDI */
 export function captureNativePlayed(route, data) {
     if (!shouldCapture() || !route || !data || !data.length) return;
+    const ch = liveCaptureChannel(route.channel);
+    if (isOverdubCapturing()) touchLiveRouteProgram(ch);
     const status = data[0] | 0;
     if (status >= 0xf0) return;
     const type = status & 0xf0;
-    const ch = route.channel | 0;
     if ((type === 0x90 || type === 0x80) && data.length >= 3) {
         let note = data[1] | 0;
         if (route.transpose) note += route.transpose | 0;
@@ -366,8 +431,9 @@ function rememberProgram(route) {
     return { ch, program: program & 127, sig };
 }
 
-function writeProgram(route, ms, live) {
-    const { ch, program } = rememberProgram(route);
+function writeProgram(route, ms, live, chOverride = null) {
+    const { ch: routeCh, program } = rememberProgram(route);
+    const ch = chOverride != null ? (chOverride | 0) : routeCh;
     push({ ms, live, ch, type: 0xb0, a: 0, b: route.bankMSB & 127 });
     push({ ms, live, ch, type: 0xb0, a: 32, b: route.bankLSB & 127 });
     push({ ms, live, ch, type: 0xc0, a: program, b: 0, drum: !!route.isDrum });
@@ -376,10 +442,11 @@ function writeProgram(route, ms, live) {
 export function captureRouteProgram(route) {
     if (!shouldCapture() || !route || route.enabled === false) return;
     if (route.kind !== 'midi' && route.kind !== 'virtual') return;
-    const { ch, sig } = rememberProgram(route);
-    if (lastProgram.get(ch) === sig) return;
-    lastProgram.set(ch, sig);
-    writeProgram(route, nowMs(), true);
+    const { ch: routeCh, sig } = rememberProgram(route);
+    if (lastProgram.get(routeCh) === sig) return;
+    lastProgram.set(routeCh, sig);
+    const capCh = liveCaptureChannel(route.channel | 0);
+    writeProgram(route, nowMs(), true, capCh);
 }
 
 export function startRecording(routes, opts = {}) {
@@ -389,6 +456,7 @@ export function startRecording(routes, opts = {}) {
     if (!append) {
         stopPlayback();
         clearPerformanceSlots();
+        clearLayerFrameworkState();
         events = [];
         currentCaptureLayer = 0;
         importedSmfMultiTrack = false;
@@ -401,7 +469,7 @@ export function startRecording(routes, opts = {}) {
     } else {
         if (playing) stopPlayback();
         lastProgram.clear();
-        const base = sortedEvents();
+        const base = alignNoteChannelsToLayerPatches(sortedEvents());
         playbackSlot = base.map((e) => ({ ...e }));
         captureSlot = [];
         currentCaptureLayer = maxRecLayerInList(base) + 1;
@@ -412,8 +480,28 @@ export function startRecording(routes, opts = {}) {
         }
         startedAt = performance.now();
     }
-    capturing = true;
     const seen = new Set();
+    let primaryRoute = null;
+    for (const r of routes || []) {
+        if (!r || r.enabled === false) continue;
+        if (r.kind !== 'midi' && r.kind !== 'virtual') continue;
+        if (!primaryRoute) primaryRoute = r;
+    }
+    const baseForCh = append ? (playbackSlot || sortedEvents()) : [];
+    const plan = primaryRoute
+        ? planLayerStart(primaryRoute, baseForCh, currentCaptureLayer, { append })
+        : { channel: 0 };
+    const captureCh = plan.channel | 0;
+    midiLayerLog('L7-rec', 'planLayerStart', {
+        rev: MIDI_LAYER_LOG_REV,
+        append,
+        layer: currentCaptureLayer,
+        captureCh,
+        drum: !!primaryRoute?.isDrum,
+        snapCh: plan.snapshot?.ch,
+    });
+
+    capturing = true;
     for (const r of routes || []) {
         if (!r || r.enabled === false) continue;
         if (r.kind !== 'midi' && r.kind !== 'virtual') continue;
@@ -421,7 +509,10 @@ export function startRecording(routes, opts = {}) {
         if (seen.has(ch)) continue;
         seen.add(ch);
         lastProgram.set(ch, rememberProgram(r).sig);
-        if (!append) writeProgram(r, 0, false);
+        if (r === primaryRoute) {
+            if (!append) writeProgram(r, 0, false, captureCh);
+            else writeProgram(r, nowMs(), true, captureCh);
+        }
     }
 }
 
@@ -431,6 +522,7 @@ export function stopRecording() {
         const [ch, note] = k.split(':');
         pushNoteOff(Number(ch), Number(note));
     }
+    alignNoteChannelsToLayerPatches(events);
     clearPerformanceSlots();
     capturing = false;
     captureAppend = false;
@@ -454,34 +546,41 @@ function playbackSlotDurationMs() {
 /** 多次「录→播+录」：每层一轨，简谱按 recLayer 分轨 */
 export function summarizeRecordingLayers(events) {
     const list = events || getPerformanceEvents();
+    const patches = buildLayerProgramPatches(list);
     const byLayer = new Map();
     for (const e of list) {
         const L = eventRecLayer(e);
         const id = layerJianpuId(L);
         if (!byLayer.has(L)) {
+            const patch = patches.get(L);
             byLayer.set(L, {
                 id,
                 recLayer: L,
-                name: `录制 ${L + 1}`,
+                name: recordingLayerTrackName(L, list),
                 noteOns: 0,
                 ch: e.ch | 0,
+                isDrum: !!(patch?.ready && patch.drum),
             });
         }
         const row = byLayer.get(L);
         if (e.type === 0x90 && e.b > 0) row.noteOns += 1;
     }
     if (isOverdubCapturing() && !byLayer.has(currentCaptureLayer)) {
+        const patch = patches.get(currentCaptureLayer);
         byLayer.set(currentCaptureLayer, {
             id: layerJianpuId(currentCaptureLayer),
             recLayer: currentCaptureLayer,
-            name: `录制 ${currentCaptureLayer + 1}…`,
-            noteOns: 1,
+            name: `${recordingLayerTrackName(currentCaptureLayer, list)}…`,
+            noteOns: 0,
             ch: 0,
+            isDrum: !!(patch?.ready && patch.drum),
         });
     }
     const out = [...byLayer.values()].sort((a, b) => a.recLayer - b.recLayer);
     for (const t of out) {
-        if (!t.noteOns && !isOverdubCapturing()) t.name += '（无旋律）';
+        if (!t.noteOns && !isOverdubCapturing()) {
+            if (!patches.get(t.recLayer)?.ready) t.name += '（无旋律）';
+        }
     }
     return out.filter((t) => t.noteOns > 0 || (isOverdubCapturing() && t.recLayer === currentCaptureLayer));
 }
@@ -876,7 +975,7 @@ function toMidiBytesBySmfTrack(list) {
 export function recordingLayerExportSummary(list) {
     const layers = new Set();
     for (const e of list || []) layers.add(eventRecLayer(e));
-    return [...layers].sort((a, b) => a - b).map((L) => `录制 ${L + 1}`);
+    return [...layers].sort((a, b) => a - b).map((L) => recordingLayerTrackName(L, list));
 }
 
 function toMidiBytesByRecLayer(list) {
@@ -891,8 +990,7 @@ function toMidiBytesByRecLayer(list) {
     const trackBodies = [trackBytes(tempoEv)];
     for (const L of layers) {
         const chList = by.get(L).slice().sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
-        const drum = chList.some((e) => e.drum || (e.ch | 0) === 9);
-        const items = [metaTrackName(`录制 ${L + 1}${drum ? ' · 鼓' : ''}`)];
+        const items = [metaTrackName(recordingLayerTrackName(L, list))];
         for (const e of chList) {
             items.push({ tick: msToTick(e.ms), bytes: eventToChannelBytes(e, e.ch | 0) });
         }
@@ -1134,11 +1232,13 @@ export function loadPerformance(list) {
     }
     const cleaned = dedupeCoincidentNoteOns(list || []);
     events = cleaned.map((e, i) => ({ ...e, ord: i }));
+    alignNoteChannelsToLayerPatches(events);
     const trks = new Set(events.map((e) => e.trk).filter((t) => t != null));
     importedSmfMultiTrack = trks.size > 1;
     seq = events.length;
     capturing = false;
     held.clear();
+    syncFrozenFromEvents(events);
 }
 
 let playing = false;
@@ -1208,6 +1308,7 @@ export function stopPlayback(noteOff) {
     playTick = null;
     playClockPaused = 0;
     playClockPauseStart = 0;
+    endPlaybackProgramGuards();
     return was;
 }
 
@@ -1221,13 +1322,17 @@ export function playPerformance(sink, onDone, opts = {}) {
     const loopPlay = !!opts.loop;
     if (playing) stopPlayback();
     const base = playbackSlot ? playbackSlot.slice() : events.slice();
-    const list = base.sort((a, b) => a.ms - b.ms || a.ord - b.ord);
+    let list = base.sort((a, b) => a.ms - b.ms || a.ord - b.ord);
     if (!list.length) {
         if (onDone) onDone();
         return;
     }
     activePlayLoop = loopPlay;
     playLoopLengthMs = loopPlay ? playbackLoopLengthMs(list) : 0;
+    if (loopPlay && playLoopLengthMs > 0) {
+        const skipLayer = isOverdubCapturing() ? currentCaptureLayer : -1;
+        list = expandLayerTiledPlayback(list, playLoopLengthMs, skipLayer);
+    }
     if (isOverdubCapturing() && loopPlay) {
         overdubLoopLengthMs = playbackLoopLengthMs(playbackSlot || base);
         overdubLoopPass = 0;
@@ -1236,6 +1341,7 @@ export function playPerformance(sink, onDone, opts = {}) {
         overdubLoopLengthMs = 0;
     }
     if (isOverdubCapturing()) syncOverdubMasterBeforePlay();
+    beginPlaybackProgramGuards(base);
     playing = true;
     const gen = ++playGen;
     suppress = true;
@@ -1272,6 +1378,7 @@ export function playPerformance(sink, onDone, opts = {}) {
             });
         }
         suppress = false;
+        endPlaybackProgramGuards();
         if (onDone) onDone();
     };
     const step = () => {
