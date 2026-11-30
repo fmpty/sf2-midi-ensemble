@@ -6,15 +6,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const ROOT = path.join(__dirname, '..');
+const { ROOT, JDK_DIR, resolveAndroidSdk } = require('./android-env');
 const PREFERRED = ['28.0.13004108', '27.2.12479018', '26.3.11579264', '25.2.9519653'];
 
 function sdkRoot() {
-    return (
-        process.env.ANDROID_HOME ||
-        process.env.ANDROID_SDK_ROOT ||
-        path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk')
-    );
+    return resolveAndroidSdk();
 }
 
 function isValidNdkDir(dir) {
@@ -49,7 +45,7 @@ function patchGradleNdkVersion(version) {
 }
 
 function findProjectJdkHome() {
-    const tools = path.join(ROOT, '.tools', 'jdk21');
+    const tools = JDK_DIR;
     if (!fs.existsSync(tools)) return process.env.JAVA_HOME || '';
     const stack = [tools];
     while (stack.length) {

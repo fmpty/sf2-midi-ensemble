@@ -497,7 +497,31 @@ function syncDevices(list, opts = {}) {
             manualProbe: !!pendingOpts.manualProbe,
             disconnectedMac: pendingOpts.disconnectedMac || null,
         });
-        const devices = dedupeDevices(raw);
+        const probeEntriesEarly = pendingOpts.manualProbe && pendingOpts.probe?.entries
+            ? pendingOpts.probe.entries
+            : null;
+        let devices = dedupeDevices(raw);
+        if (probeEntriesEarly?.length) {
+            const synth = [];
+            for (const pe of probeEntriesEarly) {
+                const name = String(pe.name || '');
+                if (!/midi/i.test(name)) continue;
+                const mac = normalizeMac(pe.mac);
+                if (!mac) continue;
+                const compact = mac.replace(/:/g, '');
+                synth.push({
+                    id: `bt#${compact}`,
+                    name,
+                    mac,
+                    type: 'bluetooth',
+                    guessBluetooth: true,
+                    portOpen: !!pe.portOpen,
+                    statusCode: pe.statusCode,
+                    connection: pe.portOpen ? 'open' : 'closed',
+                });
+            }
+            if (synth.length) devices = dedupeDevices([...devices, ...synth]);
+        }
         /** 当前扫描里真正在线的设备 id / MAC（换绑后旧 MAC 不在集合内 → 旧卡显示断开） */
         const onlineIds = new Set();
         const onlineMacs = new Set();
@@ -550,11 +574,10 @@ function syncDevices(list, opts = {}) {
         }
 
         const scanSeen = isNativeMidiAvailable() && hub && hub._nativeScanSeen;
-        const skipOfflineSweep = devices.length === 0 && isNativeMidiAvailable() && !scanSeen;
+        const probeEntries = probeEntriesEarly;
+        const skipOfflineSweep =
+            devices.length === 0 && isNativeMidiAvailable() && !scanSeen && !probeEntries?.length;
         const forcedOffMac = pendingOpts.disconnectedMac ? normalizeMac(pendingOpts.disconnectedMac) : '';
-        const probeEntries = pendingOpts.manualProbe && pendingOpts.probe?.entries
-            ? pendingOpts.probe.entries
-            : null;
         for (const r of Object.values(state.routes)) {
             if (r.kind !== 'midi') continue;
             const mac = normalizeMac(r.deviceMac) || normalizeMac(macFromDeviceId(r.deviceId));
@@ -677,6 +700,10 @@ function renderDevices() {
     for (const key of keys) {
         const r = state.routes[key];
         const showOff = r.online === false;
+        const hitDev = r.kind === 'midi' && hub?.devices
+            ? hub.devices.find((d) => normalizeMac(deviceMac(d)) === normalizeMac(r.deviceMac))
+            : null;
+        const linking = showOff && hitDev?.btLinked && !hitDev?.portOpen;
         const card = document.createElement('div');
         card.className = `card${showOff ? ' offline' : ''}${state.selected === key ? ' selected' : ''}`;
         card.dataset.key = key;
@@ -687,7 +714,8 @@ function renderDevices() {
                     <input class="label-input" value="${escapeHtml(r.label || r.name)}" title="自定义名称" />
                     ${r.kind === 'virtual' ? '<span class="tag">虚拟</span>' : ''}
                     ${r.guessBluetooth || r.deviceMac ? '<span class="tag tag-ble">蓝牙</span>' : ''}
-                    ${showOff ? '<span class="tag tag-off">已断开</span>' : ''}
+                    ${linking ? '<span class="tag">连接中</span>' : ''}
+                    ${showOff && !linking ? '<span class="tag tag-off">已断开</span>' : ''}
                 </div>
                 <div class="card-actions">
                     <label class="switch"><input type="checkbox" data-field="enabled" ${r.enabled ? 'checked' : ''}><span>启用</span></label>
@@ -1625,7 +1653,7 @@ function rescanMidiDevices() {
                 await Promise.race([
                     hub.refreshList(),
                     new Promise((_, reject) => {
-                        setTimeout(() => reject(new Error('读列表超时（8s）')), 8000);
+                        setTimeout(() => reject(new Error('读列表超时（30s）')), 30000);
                     }),
                 ]);
             } else if (isNativeMidiAvailable()) {
