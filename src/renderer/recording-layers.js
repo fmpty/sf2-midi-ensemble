@@ -175,9 +175,9 @@ export function buildLayerProgramPatches(list) {
         if (e.type === 0xb0 && e.a === 0) row.msb = e.b & 127;
         if (e.type === 0xb0 && e.a === 32) row.lsb = e.b & 127;
         if (e.type === 0xc0) {
-            row.ch = e.ch | 0;
             row.program = e.a & 127;
             row.drum = !!e.drum;
+            row.ch = row.drum ? GM_DRUM_CHANNEL : (e.ch | 0);
             row.ready = true;
         }
     }
@@ -211,9 +211,15 @@ function layerPatchForEvent(e) {
 }
 
 /** 回放音符必须用磁带通道，不能用事件里残留的 UI 通道号 */
+export function layerProgramChannel(patch, fallbackCh = 0) {
+    if (!patch?.ready) return fallbackCh | 0;
+    if (patch.drum) return GM_DRUM_CHANNEL;
+    return patch.ch | 0;
+}
+
 export function playbackChannelForEvent(e) {
     const patch = layerPatchForEvent(e);
-    if (patch) return patch.ch | 0;
+    if (patch) return layerProgramChannel(patch, e.ch | 0);
     return e.ch | 0;
 }
 
@@ -221,7 +227,7 @@ export function takePlaybackLayerProgramForNote(e) {
     if (!e || e.type !== 0x90 || e.b <= 0) return null;
     const patch = layerPatchForEvent(e);
     if (!patch) return null;
-    const pch = patch.ch != null ? (patch.ch | 0) : (e.ch | 0);
+    const pch = layerProgramChannel(patch, e.ch | 0);
     return { ch: pch, patch };
 }
 
@@ -304,12 +310,14 @@ export function alignNoteChannelsToLayerPatches(list) {
     const patches = buildLayerProgramPatches(list);
     if (!patches.size) return list;
     for (const e of list) {
-        if (e.type !== 0x90 && e.type !== 0x80) continue;
         if (e.recLayer == null) continue;
         const patch = patches.get(eventRecLayer(e));
         if (!patch?.ready) continue;
-        const want = patch.ch | 0;
-        if ((e.ch | 0) !== want) e.ch = want;
+        const want = layerProgramChannel(patch, patch.ch | 0);
+        if ((e.type === 0x90 || e.type === 0x80 || e.type === 0xc0 || e.type === 0xb0 || e.type === 0xe0)
+            && (e.ch | 0) !== want) {
+            e.ch = want;
+        }
     }
     return list;
 }

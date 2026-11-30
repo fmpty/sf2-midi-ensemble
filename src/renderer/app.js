@@ -62,7 +62,7 @@ import {
     invalidatePlaybackProgramOnChannel,
     recordingLayerProgramSnapshot,
 } from './performance-midi.js';
-import { restoreLayerTapeOnEngine, shouldApplyUiRouteToEngine } from './layer-engine-sync.js';
+import { restoreLayerTapeOnEngine } from './layer-engine-sync.js';
 import {
     dedupeDevices,
     deviceMac,
@@ -323,7 +323,7 @@ function primaryInputRoute() {
 function restoreRecordedLayerProgramsOnEngine() {
     if (!engine?.started || !hasPerformance()) return;
     if (isCapturing() && !isOverdubCapturing()) return;
-    restoreLayerTapeOnEngine(getPerformanceEvents(), applyRecordedProgramPatch, { skipMonitor: true });
+    restoreLayerTapeOnEngine(getPerformanceEvents(), applyRecordedProgramPatch);
 }
 
 function syncEngineProgramForChannel(ch) {
@@ -347,7 +347,7 @@ function syncEngineProgramForChannel(ch) {
     }
     engine.applyRoute({ ...route, channel: c });
     invalidatePlaybackProgramOnChannel(c);
-    if (!isPlaying()) restoreRecordedLayerProgramsOnEngine();
+    restoreRecordedLayerProgramsOnEngine();
 }
 
 function syncAllEngineRoutes() {
@@ -370,15 +370,19 @@ function applyRoute(route) {
     captureRouteProgram(route);
     if (isOverdubCapturing()) {
         const cap = overdubLiveCaptureChannel();
-        if (!shouldApplyUiRouteToEngine(route, { overdub: true, monitorCh: cap })) {
+        if (cap == null) {
             pushRoutesToNative();
             restoreRecordedLayerProgramsOnEngine();
             return;
         }
+        engine.applyRoute({ ...route, channel: cap });
+        pushRoutesToNative();
+        restoreRecordedLayerProgramsOnEngine();
+        return;
     }
     engine.applyRoute(route);
     pushRoutesToNative();
-    if (!isPlaying()) restoreRecordedLayerProgramsOnEngine();
+    if (!isCapturing()) restoreRecordedLayerProgramsOnEngine();
 }
 
 /** 原生合成时把路由表下发给原生层，MIDI 插件据此直接发声（不绕 WebView） */
