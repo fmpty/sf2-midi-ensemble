@@ -41,19 +41,21 @@ function toDev(d) {
         mac = id.slice(3).match(/.{2}/g).join(':').toUpperCase();
     }
     const portOpen = d.portOpen === true;
+    const statusCode = d.statusCode != null ? Number(d.statusCode) : (portOpen ? 3 : 0);
+    const linked = statusCode >= 2;
     return {
         id,
         mac,
         name: d.name || id,
         manufacturer: d.manufacturer || '',
         type: d.type != null ? String(d.type) : '',
-        connected: portOpen,
+        connected: portOpen || linked,
         portOpen,
-        statusCode: d.statusCode != null ? Number(d.statusCode) : (portOpen ? 3 : 0),
-        /** 仅 portOpen 算在线，避免鸿蒙兼容层 statusCode/connected 误报 */
+        statusCode,
         online: portOpen,
-        state: portOpen ? 'connected' : 'disconnected',
-        connection: portOpen ? 'open' : '',
+        btLinked: linked,
+        state: portOpen ? 'connected' : (linked ? 'linked' : 'disconnected'),
+        connection: portOpen ? 'open' : (linked ? 'linked' : ''),
         guessBluetooth: /bluetooth|ble/i.test(d.type || '') || !!d.bluetooth,
         /** 原生插件返回的完整字段，便于 logcat / 日志里对照 */
         nativeRaw: typeof d === 'object' && d ? { ...d } : d,
@@ -93,11 +95,15 @@ export class NativeMidiHub {
     _openPortsInBackground() {
         const p = nativeMidiPlugin();
         if (!p || typeof p.openAll !== 'function') return;
-        midiTrace('openPorts-background');
-        void p
-            .openAll()
-            .catch((e) => this.onError(e))
-            .then(() => this.refresh().catch(() => {}));
+        clearTimeout(this._openPortsDebounce);
+        this._openPortsDebounce = setTimeout(() => {
+            this._openPortsDebounce = null;
+            midiTrace('openPorts-background');
+            void p
+                .openAll()
+                .catch((e) => this.onError(e))
+                .then(() => this.refresh().catch(() => {}));
+        }, 2000);
     }
 
     /** 供 UI 判断「列表暂时为空但仍在演奏」 */
@@ -193,6 +199,13 @@ export class NativeMidiHub {
             rawNative: rawArr,
             nativeDebug: extra.nativeDebug ?? null,
         });
+        const needsPort = list.some(
+            (d) => d.statusCode >= 2 && !d.portOpen
+                && (String(d.type).toLowerCase() === 'bluetooth' || String(d.id).startsWith('bt#')),
+        );
+        if (needsPort) {
+            this._openPortsInBackground();
+        }
     }
 
     get available() {
@@ -337,11 +350,37 @@ export class NativeMidiHub {
         this._publishDevices(res.devices || [], { nativeDebug: res.debug || null });
     }
 
-    /** UI「刷新手柄列表」：先挂上 devicesChanged，再读列表；open 在后台，列表会随端口打开更新 */
+    /** UI「刷新手柄列表」：先 open/探测再读列表（避免「已配对但列表空」） */
     async refreshList() {
         await this._bindNativeListeners();
+        const p = nativeMidiPlugin();
+        if (!p) return;
+        if (typeof p.probeDevices === 'function') {
+            try {
+                const res = await this._pluginCallWithTimeout(p.probeDevices(), 25000, 'probeDevices');
+                this._publishDevices(res.devices || [], {
+                    manualProbe: true,
+                    probe: res.probe || null,
+                    nativeDebug: res.debug || null,
+                });
+                if ((res.devices || []).length > 0) return;
+            } catch (e) {
+                this.onError(e);
+            }
+        }
+        if (typeof p.openAll === 'function') {
+            try {
+                await this._pluginCallWithTimeout(p.openAll(), 20000, 'openAll');
+            } catch (e) {
+                this.onError(e);
+            }
+        }
         await this.refresh();
-        this._openPortsInBackground();
+        if (this.devices.length === 0 && typeof p.scanBle === 'function') {
+            await p.scanBle().catch((e) => this.onError(e));
+            await p.openAll().catch((e) => this.onError(e));
+            await this.refresh();
+        }
     }
 
     refreshFromEvent(ev) {
