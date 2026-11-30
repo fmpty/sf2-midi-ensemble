@@ -61,6 +61,7 @@ import {
     overdubLiveCaptureChannel,
     invalidatePlaybackProgramOnChannel,
     recordingLayerProgramSnapshot,
+    recordingPlaybackLikeSmf,
 } from './performance-midi.js';
 import { restoreLayerTapeOnEngine } from './layer-engine-sync.js';
 import {
@@ -1915,34 +1916,36 @@ function applyRecordedProgramPatch(ch, patch, { via = 'tape' } = {}) {
 function performRecordedEvent(e) {
     if (!engine || !engine.started) return;
     const trackMuted = isPlaybackMutedForEvent(e);
+    const smfTape = recordingPlaybackLikeSmf(getPerformanceEvents());
+    const playCh = smfTape ? (e.ch | 0) : playbackChannelForEvent(e);
     enterPlaybackSink();
     try {
         if (e.type === 0x90 && e.b > 0) {
-            const layerProg = takePlaybackLayerProgramForNote(e);
-            const noteCh = playbackChannelForEvent(e);
-            if (layerProg?.patch?.ready) {
-                applyRecordedProgramPatch(layerProg.ch, layerProg.patch, { via: 'noteOn' });
-            } else if ((e.ch | 0) !== noteCh) {
-                midiLayerLog('L7-rec', 'noteChFix', { evCh: e.ch | 0, playCh: noteCh, layer: e.recLayer });
+            if (!smfTape) {
+                const layerProg = takePlaybackLayerProgramForNote(e);
+                if (layerProg?.patch?.ready) {
+                    applyRecordedProgramPatch(layerProg.ch, layerProg.patch, { via: 'noteOn' });
+                } else if ((e.ch | 0) !== playCh) {
+                    midiLayerLog('L7-rec', 'noteChFix', { evCh: e.ch | 0, playCh, layer: e.recLayer });
+                }
             }
             const vel = playbackVelocity(e.b);
             if (!trackMuted) {
-                engine.noteOff(noteCh, e.a);
-                if (vel > 0) engine.noteOn(noteCh, e.a, vel);
+                engine.noteOff(playCh, e.a);
+                if (vel > 0) engine.noteOn(playCh, e.a, vel);
             }
         } else if (e.type === 0x80 || (e.type === 0x90 && e.b === 0)) {
-            // 无论练习轨是否静音，都要 Off，避免与合成器状态脱节
-            engine.noteOff(playbackChannelForEvent(e), e.a);
-        } else if (e.type === 0xc0 && skipTapeProgramChangeDuringPlayback(e)) {
+            engine.noteOff(playCh, e.a);
+        } else if (e.type === 0xc0 && !smfTape && skipTapeProgramChangeDuringPlayback(e)) {
             return;
         } else if (e.type === 0xb0 && typeof engine.controllerChange === 'function') {
             if (e.a === 7 || e.a === 11) return;
-            engine.controllerChange(playbackChannelForEvent(e), e.a, e.b);
+            engine.controllerChange(playCh, e.a, e.b);
         } else if (e.type === 0xe0 && typeof engine.pitchWheel === 'function') {
-            engine.pitchWheel(playbackChannelForEvent(e), ((e.b & 127) << 7) | (e.a & 127));
+            engine.pitchWheel(playCh, ((e.b & 127) << 7) | (e.a & 127));
         } else if (e.type === 0xc0 && typeof engine.programChange === 'function') {
             const bank = ((e.bank?.msb & 127) << 7) | (e.bank?.lsb & 127);
-            engine.programChange(playbackChannelForEvent(e), e.a, !!e.drum, bank);
+            engine.programChange(playCh, e.a, !!e.drum, bank);
             markPlaybackProgramFromEvent(e, e.bank?.msb ?? 0, e.bank?.lsb ?? 0);
         }
     } finally {

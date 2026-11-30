@@ -4,6 +4,7 @@
  */
 import { transformVelocity } from './midi.js';
 import { midiLayerLog, MIDI_LAYER_LOG_REV } from './midi-layer-log.js';
+import { recordingPlaybackLikeSmf, syncRecordingToSmfTracks } from './recording-smf-sync.js';
 import {
     beginPlaybackProgramGuards,
     captureChannelForLayer,
@@ -49,6 +50,7 @@ export {
 } from './recording-layers.js';
 
 export { getMonitorChannel as overdubLiveCaptureChannel } from './recording-layers.js';
+export { recordingPlaybackLikeSmf, syncRecordingToSmfTracks } from './recording-smf-sync.js';
 
 const PPQ = 480;
 const DEFAULT_USPQ = 500000;
@@ -470,7 +472,10 @@ export function startRecording(routes, opts = {}) {
         if (playing) stopPlayback();
         lastProgram.clear();
         const base = alignNoteChannelsToLayerPatches(sortedEvents());
+        const ntrk = syncRecordingToSmfTracks(base);
+        if (ntrk > 1) importedSmfMultiTrack = true;
         playbackSlot = base.map((e) => ({ ...e }));
+        events = base.map((e) => ({ ...e }));
         captureSlot = [];
         currentCaptureLayer = maxRecLayerInList(base) + 1;
         clearOverdubMasterClock();
@@ -523,6 +528,8 @@ export function stopRecording() {
         pushNoteOff(Number(ch), Number(note));
     }
     alignNoteChannelsToLayerPatches(events);
+    const ntrk = syncRecordingToSmfTracks(events);
+    if (ntrk > 1) importedSmfMultiTrack = true;
     clearPerformanceSlots();
     capturing = false;
     captureAppend = false;
@@ -988,9 +995,16 @@ function toMidiBytesByRecLayer(list) {
     const layers = [...by.keys()].sort((a, b) => a - b);
     const tempoEv = [{ tick: 0, bytes: [0xff, 0x51, 0x03, 0x07, 0xa1, 0x20] }];
     const trackBodies = [trackBytes(tempoEv)];
+    const patches = buildLayerProgramPatches(list);
     for (const L of layers) {
         const chList = by.get(L).slice().sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
-        const items = [metaTrackName(recordingLayerTrackName(L, list))];
+        const patch = patches.get(L);
+        const ch = patch?.ready ? layerProgramChannel(patch, chList[0]?.ch | 0) : (chList[0]?.ch | 0);
+        const drum = !!(patch?.drum);
+        const items = [
+            channelTrackName(ch, drum),
+            metaTrackName(recordingLayerTrackName(L, list)),
+        ];
         for (const e of chList) {
             items.push({ tick: msToTick(e.ms), bytes: eventToChannelBytes(e, e.ch | 0) });
         }
@@ -1342,7 +1356,7 @@ export function playPerformance(sink, onDone, opts = {}) {
         overdubLoopLengthMs = 0;
     }
     if (isOverdubCapturing()) syncOverdubMasterBeforePlay();
-    beginPlaybackProgramGuards(base);
+    if (!recordingPlaybackLikeSmf(base)) beginPlaybackProgramGuards(base);
     playing = true;
     const gen = ++playGen;
     suppress = true;
