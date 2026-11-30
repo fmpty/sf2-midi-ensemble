@@ -576,17 +576,17 @@ public class MidiBridgePlugin extends Plugin {
         meta.put(key, obj);
         opening.add(key);
         try {
-            midiManager.openDevice(info, device -> {
+        midiManager.openDevice(info, device -> {
                 opening.remove(key);
-                if (device == null) {
+            if (device == null) {
                     layerLog("L3-open", "openDevice null key=" + key + " retry=500ms");
                     closeDevice(key, "openDevice-null");
                     mainHandler.postDelayed(() -> openInfo(info), 500);
-                    return;
-                }
+                return;
+            }
                 layerLog("L3-open", "openDevice ok key=" + key);
-                attachOutputPort(key, device);
-            }, mainHandler);
+            attachOutputPort(key, device);
+        }, mainHandler);
         } catch (RuntimeException e) {
             layerLog("L3-open", "openInfo exception key=" + key + " " + e.getMessage());
             opening.remove(key);
@@ -618,23 +618,23 @@ public class MidiBridgePlugin extends Plugin {
         meta.put(key, obj);
         opening.add(key);
         try {
-            midiManager.openBluetoothDevice(dev, device -> {
+        midiManager.openBluetoothDevice(dev, device -> {
                 opening.remove(key);
-                if (device == null) {
+            if (device == null) {
                     if (preferHarmonyGattWorkarounds()) {
                         layerLog("L3-open", "openBluetoothDevice null key=" + key + " → gatt");
-                        JSObject m = meta.get(key);
-                        if (m != null) m.put("connected", false);
+                JSObject m = meta.get(key);
+                if (m != null) m.put("connected", false);
                         scheduleGattFallback(key);
                         mainHandler.post(MidiBridgePlugin.this::emitDevices);
                     } else {
                         layerLog("L3-open", "openBluetoothDevice null key=" + key + " close");
                         closeDevice(key, "openBluetooth-null");
                     }
-                    return;
-                }
-                attachOutputPort(key, device);
-            }, mainHandler);
+                return;
+            }
+            attachOutputPort(key, device);
+        }, mainHandler);
         } catch (RuntimeException e) {
             layerLog("L3-open", "openBluetooth exception key=" + key);
             opening.remove(key);
@@ -727,21 +727,21 @@ public class MidiBridgePlugin extends Plugin {
     }
 
     private void dispatchMidi(String key, byte[] msg, int offset, int count) {
-        boolean played = com.sf2ensemble.synth.SynthBridgePlugin.deliver(key, msg, offset, count);
-        JSArray arr = new JSArray();
+                boolean played = com.sf2ensemble.synth.SynthBridgePlugin.deliver(key, msg, offset, count);
+                JSArray arr = new JSArray();
         int end = Math.min(msg.length, offset + count);
         for (int i = Math.max(0, offset); i < end; i++) arr.put(msg[i] & 0xff);
-        JSObject payload = new JSObject();
-        payload.put("id", key);
-        payload.put("data", arr);
-        payload.put("played", played);
+                JSObject payload = new JSObject();
+                payload.put("id", key);
+                payload.put("data", arr);
+                payload.put("played", played);
         JSObject row = meta.get(key);
         if (row != null) {
             String mac = row.optString("mac", "");
             if (!mac.isEmpty()) payload.put("mac", mac);
         }
-        notifyListeners("midiMessage", payload);
-    }
+                notifyListeners("midiMessage", payload);
+            }
 
     /** 系统 MIDI 端口打不开时，直接订 BLE-MIDI 特征。同一条连接等系统先松开。 */
     private void scheduleGattFallback(String key) {
@@ -1361,9 +1361,9 @@ public class MidiBridgePlugin extends Plugin {
 
     private int openAllSystemMidi() {
         if (midiManager == null) return 0;
-        MidiDeviceInfo[] infos = midiManager.getDevices();
+            MidiDeviceInfo[] infos = midiManager.getDevices();
         int n = 0;
-        if (infos != null) {
+            if (infos != null) {
             for (MidiDeviceInfo info : infos) {
                 openInfo(info);
                 n++;
@@ -1397,8 +1397,8 @@ public class MidiBridgePlugin extends Plugin {
         try {
             bonded = bm.getAdapter().getBondedDevices();
         } catch (SecurityException e) {
-            return;
-        }
+                return;
+            }
         if (bonded == null) return;
         for (BluetoothDevice dev : bonded) {
             String addr = dev.getAddress();
@@ -1694,15 +1694,15 @@ public class MidiBridgePlugin extends Plugin {
 
     private void finishOpenAll(PluginCall call) {
         emitDevices();
-        JSObject res = new JSObject();
-        res.put("devices", deviceArray());
+                JSObject res = new JSObject();
+                res.put("devices", deviceArray());
         if (midiManager != null) {
             MidiDeviceInfo[] infos = midiManager.getDevices();
             res.put("systemCount", infos == null ? 0 : infos.length);
         } else {
             res.put("systemCount", 0);
         }
-        call.resolve(res);
+                call.resolve(res);
     }
 
     /**

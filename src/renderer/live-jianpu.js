@@ -5,6 +5,7 @@ import { DRUM_NOTES } from './gm.js';
 import {
     buildPageTrackNotesMap,
     buildPracticeNoteList,
+    JIANPU_LIVE_REC_ID,
     practiceIdForEvent,
 } from './performance-midi.js';
 import { isMobile } from './platform.js';
@@ -427,19 +428,31 @@ function buildTrackNotesList(allEvents, trackId) {
     let notes = buildPracticeNoteList(allEvents, new Set([trackId]));
     if (!notes.length) {
         notes = (allEvents || [])
-            .filter((e) => e.type === 0x90 && e.b > 0 && practiceIdForEvent(e, allEvents) === trackId)
+            .filter((e) => {
+                if (e.type !== 0x90 || e.b <= 0) return false;
+                if (e.jianpuLane === trackId) return true;
+                return practiceIdForEvent(e, allEvents) === trackId;
+            })
             .sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
     }
     if (notes.length > MAX_NOTES_PER_LANE) notes = notes.slice(0, MAX_NOTES_PER_LANE);
     return notes;
 }
 
+function applyRevealProgress(notes, ctx, trackId) {
+    const list = notes || [];
+    if (!ctx?.revealProgressTrackIds?.has(trackId)) return list;
+    const cap = ctx.liveRevealMs ?? 0;
+    return list.filter((e) => (e.ms | 0) <= (cap | 0));
+}
+
 function notesForTrack(ctx, trackId) {
     const page = ctx?.pageNotesMap;
-    if (page?.has(trackId)) return page.get(trackId) || [];
-    const cache = ctx?.notesByTrack;
-    if (cache?.has(trackId)) return cache.get(trackId);
-    return buildTrackNotesList(ctx?.allEvents, trackId);
+    let notes;
+    if (page?.has(trackId)) notes = page.get(trackId) || [];
+    else if (ctx?.notesByTrack?.has(trackId)) notes = ctx.notesByTrack.get(trackId);
+    else notes = buildTrackNotesList(ctx?.allEvents, trackId);
+    return applyRevealProgress(notes, ctx, trackId);
 }
 
 function ensurePageNotesForMeasures(ctx, miStart, miEnd) {
@@ -552,6 +565,7 @@ export class LiveJianpuPanel {
         /** @type {Map<string, HTMLElement>} */
         this.laneEls = new Map();
         this._playheadPx = -1;
+        this._revealDrawBucket = -1;
         this._lastPlayheadMs = 0;
         this._scoreCtx = null;
         this._trackPage = 0;
@@ -846,7 +860,8 @@ export class LiveJianpuPanel {
 
         for (const t of tracks) {
             const notes = notesForTrack(ctx, t.id);
-            if (!notes.length) continue;
+            const isRevealLane = ctx.revealProgressTrackIds?.has(t.id);
+            if (!notes.length && !isRevealLane) continue;
             const pageNotes = notesInMeasureRange(notes, miStart, miEnd);
             const layout = scanLaneLayout(pageNotes, this.pxPerMs);
             const tonic = ctx.tonicByTrack?.get(t.id) ?? trackTonicFromNotes(notes);
@@ -1062,6 +1077,7 @@ export class LiveJianpuPanel {
         this._laneAvailPx = null;
         this.hasScore = false;
         this.durationMs = 0;
+        this._revealDrawBucket = -1;
         this.mutedTracks.clear();
         this.laneEls.clear();
         if (this.lanesHost) this.lanesHost.innerHTML = '';
@@ -1171,7 +1187,9 @@ export class LiveJianpuPanel {
     /**
      * 录制中增量刷新：扩展时间轴、重绘当前页，保留分页/静音；竖线由 setPlayheadMs 驱动。
      */
-    updateLiveTimeline(allEvents, trackMeta, durationMs, routeForChannel, cursorMs = 0) {
+    updateLiveTimeline(allEvents, trackMeta, durationMs, routeForChannel, cursorMs = 0, opts = {}) {
+        const revealIds = opts.revealProgressTrackIds;
+        const revealSet = revealIds?.length ? new Set(revealIds) : null;
         if (!this.lanesHost || !this.innerEl) return 0;
         const enteringFromStatic = !!(this._scoreCtx && this._scoreCtx.live !== true);
         const extendingLive = !!(this._scoreCtx && this._scoreCtx.live === true);
@@ -1206,12 +1224,16 @@ export class LiveJianpuPanel {
                 dur,
                 routeForChannel,
                 live: true,
+                revealProgressTrackIds: revealSet,
+                liveRevealMs: revealSet?.size ? cursor : null,
+                overdubMerged: !!opts.overdubMerged,
                 notesByTrack: null,
                 tonicByTrack: null,
                 notesReady: true,
                 _pageNotesKey: '',
                 pageNotesMap: null,
             };
+            this._revealDrawBucket = -1;
             this.hasScore = true;
             this.setPracticeTitle(playable.length ? `简谱 ${playable.length} 轨` : '简谱 · 录制');
             this.syncVisible();
@@ -1245,6 +1267,9 @@ export class LiveJianpuPanel {
             dur,
             routeForChannel,
             live: true,
+            revealProgressTrackIds: revealSet ?? this._scoreCtx.revealProgressTrackIds,
+            liveRevealMs: revealSet?.size ? cursor : this._scoreCtx.liveRevealMs,
+            overdubMerged: opts.overdubMerged != null ? !!opts.overdubMerged : this._scoreCtx.overdubMerged,
             _pageNotesKey: '',
         };
         this.hasScore = true;
@@ -1265,6 +1290,19 @@ export class LiveJianpuPanel {
         if (!this.playheadEl) return;
         this._lastPlayheadMs = Math.max(0, ms | 0);
         if (!this._measuresPerView || !this._timePageCount) return;
+
+        const ctx = this._scoreCtx;
+        if (ctx?.revealProgressTrackIds?.size) {
+            const cap = this._lastPlayheadMs;
+            if (ctx.liveRevealMs !== cap) {
+                ctx.liveRevealMs = cap;
+                const bucket = Math.floor(cap / 80);
+                if (bucket !== this._revealDrawBucket) {
+                    this._revealDrawBucket = bucket;
+                    this.renderCurrentPage();
+                }
+            }
+        }
 
         const needTimePage = Math.floor(this._lastPlayheadMs / MEASURE_MS / this._measuresPerView);
         if (

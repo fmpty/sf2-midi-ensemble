@@ -7,13 +7,25 @@ import { transformVelocity } from './midi.js';
 const PPQ = 480;
 const DEFAULT_USPQ = 500000;
 
+/** 已废弃：请用 layerJianpuId */
+export const JIANPU_LIVE_REC_ID = 'live-rec';
+
 const wrapped = new WeakSet();
+let currentCaptureLayer = 0;
 let capturing = false;
+/** 叠加录制：保留已有 MIDI，与播放时间轴对齐 */
+let captureAppend = false;
 let suppress = false;
 let startedAt = 0;
 let seq = 0;
-/** @type {object[]} */
+/** @type {object[]} 合并后的演奏数据（导出 / 空闲态） */
 let events = [];
+/** 播放槽：叠加录制时仅用于回放的上一次内容 */
+/** @type {null | object[]} */
+let playbackSlot = null;
+/** 录制槽：叠加录制时本次新写入 */
+/** @type {null | object[]} */
+let captureSlot = null;
 /** 导入的多轨 SMF（录制数据为 false） */
 let importedSmfMultiTrack = false;
 const held = new Set();
@@ -22,9 +34,34 @@ let playTimer = 0;
 let playNotes = [];
 let playGen = 0;
 let playStarted = 0;
+/** 正在由回放调度发 MIDI（与现场录入区分） */
+let playbackSinkDepth = 0;
+/** 边录边播：停播后录制时间轴从该毫秒继续走 */
+let captureTimelineAnchorMs = 0;
+let captureTimelineAnchorWall = 0;
+
+export function enterPlaybackSink() {
+    playbackSinkDepth++;
+}
+
+export function leavePlaybackSink() {
+    playbackSinkDepth = Math.max(0, playbackSinkDepth - 1);
+}
+
+function captureTimelineMs() {
+    if (playing) {
+        return captureTimelineAnchorMs + Math.max(0, playbackTimelineMs());
+    }
+    if (captureTimelineAnchorWall) {
+        return captureTimelineAnchorMs + Math.max(0, performance.now() - captureTimelineAnchorWall);
+    }
+    return Math.max(0, performance.now() - startedAt);
+}
 
 function nowMs() {
-    return capturing ? Math.max(0, performance.now() - startedAt) : 0;
+    if (!capturing) return 0;
+    if (isOverdubCapturing()) return Math.max(0, captureTimelineMs());
+    return Math.max(0, performance.now() - startedAt);
 }
 
 export function hasPerformance() {
@@ -32,18 +69,80 @@ export function hasPerformance() {
     return events.some((e) => (e.type === 0x90 && e.b > 0) || e.live);
 }
 
+/** 是否有可播放的演奏源（含边播边录时冻结的播放槽） */
+export function hasPlaybackSource() {
+    if (playbackSlot?.length) return true;
+    return hasPerformance();
+}
+
 export function performanceDurationMs() {
+    const list = mergedEventList();
     let max = 0;
-    for (const e of events) if (e.ms > max) max = e.ms;
+    for (const e of list) if (e.ms > max) max = e.ms;
     return max;
+}
+
+function mergedEventList() {
+    // 同步录制时新事件已实时写入 events，读侧始终看这一条时间线
+    return events.slice().sort((a, b) => a.ms - b.ms || a.ord - b.ord);
+}
+
+function clearPerformanceSlots() {
+    playbackSlot = null;
+    captureSlot = null;
+    captureTimelineAnchorMs = 0;
+    captureTimelineAnchorWall = 0;
+}
+
+export function layerJianpuId(layer) {
+    return `layer-${layer | 0}`;
+}
+
+function eventRecLayer(e) {
+    return e?.recLayer != null ? (e.recLayer | 0) : 0;
+}
+
+function maxRecLayerInList(list) {
+    let m = -1;
+    for (const e of list || []) {
+        const L = eventRecLayer(e);
+        if (L > m) m = L;
+    }
+    return m;
+}
+
+export function recordingLayerCount(events) {
+    const set = new Set();
+    for (const e of events || []) set.add(eventRecLayer(e));
+    if (isOverdubCapturing()) set.add(currentCaptureLayer);
+    return set.size;
+}
+
+function stampRecLayer(ev) {
+    if (!capturing) return;
+    ev.recLayer = currentCaptureLayer;
+    ev.jianpuLane = layerJianpuId(currentCaptureLayer);
+}
+
+export function overdubRevealTrackId() {
+    if (!isOverdubCapturing()) return null;
+    return layerJianpuId(currentCaptureLayer);
 }
 
 export function isCapturing() {
     return capturing;
 }
 
+/** 两槽叠加：播放槽 + 录制槽同步进行 */
+export function isOverdubCapturing() {
+    return capturing && captureAppend && playbackSlot != null && captureSlot != null;
+}
+
 function shouldCapture() {
-    return capturing && !suppress;
+    if (!capturing) return false;
+    if (playbackSinkDepth > 0) return false;
+    if (suppress && !isOverdubCapturing()) return false;
+    return true;
 }
 
 function keyOf(ch, note) {
@@ -52,6 +151,12 @@ function keyOf(ch, note) {
 
 function push(ev) {
     ev.ord = seq++;
+    if (capturing) stampRecLayer(ev);
+    if (playbackSlot && captureSlot) {
+        captureSlot.push(ev);
+        events.push(ev);
+        return;
+    }
     events.push(ev);
 }
 
@@ -159,14 +264,37 @@ export function captureRouteProgram(route) {
     writeProgram(route, nowMs(), true);
 }
 
-export function startRecording(routes) {
-    stopPlayback();
-    events = [];
-    importedSmfMultiTrack = false;
+export function startRecording(routes, opts = {}) {
+    const append = !!opts.append;
+    captureAppend = append;
     held.clear();
-    lastProgram.clear();
-    seq = 0;
-    startedAt = performance.now();
+    if (!append) {
+        stopPlayback();
+        clearPerformanceSlots();
+        events = [];
+        currentCaptureLayer = 0;
+        importedSmfMultiTrack = false;
+        lastProgram.clear();
+        seq = 0;
+        startedAt = performance.now();
+    } else if (!events.length) {
+        captureAppend = false;
+        return startRecording(routes, { append: false });
+    } else {
+        if (playing) stopPlayback();
+        lastProgram.clear();
+        const base = sortedEvents();
+        playbackSlot = base.map((e) => ({ ...e }));
+        captureSlot = [];
+        currentCaptureLayer = maxRecLayerInList(base) + 1;
+        captureTimelineAnchorMs = 0;
+        captureTimelineAnchorWall = 0;
+        seq = 0;
+        for (const e of base) {
+            if ((e.ord | 0) >= seq) seq = (e.ord | 0) + 1;
+        }
+        startedAt = performance.now();
+    }
     capturing = true;
     const seen = new Set();
     for (const r of routes || []) {
@@ -176,7 +304,7 @@ export function startRecording(routes) {
         if (seen.has(ch)) continue;
         seen.add(ch);
         lastProgram.set(ch, rememberProgram(r).sig);
-        writeProgram(r, 0, false);
+        if (!append) writeProgram(r, 0, false);
     }
 }
 
@@ -186,7 +314,9 @@ export function stopRecording() {
         const [ch, note] = k.split(':');
         pushNoteOff(Number(ch), Number(note));
     }
+    clearPerformanceSlots();
     capturing = false;
+    captureAppend = false;
 }
 
 function sortedEvents() {
@@ -194,7 +324,63 @@ function sortedEvents() {
 }
 
 export function getPerformanceEvents() {
-    return sortedEvents();
+    return mergedEventList();
+}
+
+function playbackSlotDurationMs() {
+    if (!playbackSlot?.length) return 0;
+    let max = 0;
+    for (const e of playbackSlot) if (e.ms > max) max = e.ms;
+    return max;
+}
+
+/** 多次「录→播+录」：每层一轨，简谱按 recLayer 分轨 */
+export function summarizeRecordingLayers(events) {
+    const list = events || getPerformanceEvents();
+    const byLayer = new Map();
+    for (const e of list) {
+        const L = eventRecLayer(e);
+        const id = layerJianpuId(L);
+        if (!byLayer.has(L)) {
+            byLayer.set(L, {
+                id,
+                recLayer: L,
+                name: `录制 ${L + 1}`,
+                noteOns: 0,
+                ch: e.ch | 0,
+            });
+        }
+        const row = byLayer.get(L);
+        if (e.type === 0x90 && e.b > 0) row.noteOns += 1;
+    }
+    if (isOverdubCapturing() && !byLayer.has(currentCaptureLayer)) {
+        byLayer.set(currentCaptureLayer, {
+            id: layerJianpuId(currentCaptureLayer),
+            recLayer: currentCaptureLayer,
+            name: `录制 ${currentCaptureLayer + 1}…`,
+            noteOns: 1,
+            ch: 0,
+        });
+    }
+    const out = [...byLayer.values()].sort((a, b) => a.recLayer - b.recLayer);
+    for (const t of out) {
+        if (!t.noteOns && !isOverdubCapturing()) t.name += '（无旋律）';
+    }
+    return out.filter((t) => t.noteOns > 0 || (isOverdubCapturing() && t.recLayer === currentCaptureLayer));
+}
+
+export function jianpuUsesRecordingLayers(events) {
+    return isOverdubCapturing() || recordingLayerCount(events || getPerformanceEvents()) > 1;
+}
+
+export function jianpuTimelineDurationMs() {
+    let max = performanceDurationMs();
+    if (isOverdubCapturing()) {
+        max = Math.max(max, playbackSlotDurationMs(), recordingElapsedMs());
+    } else if (isCapturing()) {
+        max = Math.max(max, recordingElapsedMs());
+    }
+    return max;
 }
 
 export function jianpuTrackGrouping(events) {
@@ -339,8 +525,14 @@ export function buildPageTrackNotesMap(events, trackMetas, msFrom, msTo) {
         const ms = e.ms | 0;
         if (ms < t0 || ms >= t1) continue;
         let id;
-        if (mode === 'smf' && e.trk != null) id = smfTrackId(e.trk);
-        else id = `ch-${e.ch | 0}`;
+        if (e.jianpuLane && want.has(e.jianpuLane)) {
+            id = e.jianpuLane;
+        } else {
+            const lid = layerJianpuId(eventRecLayer(e));
+            if (want.has(lid)) id = lid;
+            else if (mode === 'smf' && e.trk != null) id = smfTrackId(e.trk);
+            else id = `ch-${e.ch | 0}`;
+        }
         if (!want.has(id)) continue;
         maps.get(id).push(e);
     }
@@ -508,7 +700,7 @@ function eventToChannelBytes(e, ch) {
 }
 
 function recordingExportEvents() {
-    return sortedEvents().filter((e) => {
+    return getPerformanceEvents().filter((e) => {
         const t = e.type | 0;
         return t >= 0x80 && t <= 0xe0;
     });
@@ -524,9 +716,69 @@ export function sanitizeMidiFilename(name, fallback = 'performance.mid') {
     return `${base}.mid`;
 }
 
+function toMidiBytesBySmfTrack(list) {
+    const byTrk = new Map();
+    for (const e of list) {
+        const t = e.trk != null ? (e.trk | 0) : 0;
+        if (!byTrk.has(t)) byTrk.set(t, []);
+        byTrk.get(t).push(e);
+    }
+    const trks = [...byTrk.keys()].sort((a, b) => a - b);
+    const tempoEv = [{ tick: 0, bytes: [0xff, 0x51, 0x03, 0x07, 0xa1, 0x20] }];
+    const trackBodies = [trackBytes(tempoEv)];
+    for (const t of trks) {
+        const chList = byTrk.get(t).slice().sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
+        const name = (chList.find((e) => e.trkName)?.trkName || '').trim() || `轨 ${t + 1}`;
+        const drum = chList.some((e) => e.drum || (e.ch | 0) === 9);
+        const items = [metaTrackName(drum ? `${name} · 鼓` : name)];
+        const ch = (chList.find((e) => e.type === 0x90 || e.type === 0x80)?.ch | 0) || 0;
+        for (const e of chList) {
+            items.push({ tick: msToTick(e.ms), bytes: eventToChannelBytes(e, e.ch != null ? e.ch : ch) });
+        }
+        trackBodies.push(trackBytes(items));
+    }
+    const out = [...smfHeaderBytes(1, trackBodies.length, PPQ)];
+    for (const body of trackBodies) {
+        out.push(...chunk([0x4d, 0x54, 0x72, 0x6b], body));
+    }
+    return new Uint8Array(out);
+}
+
 /** 标准 MIDI 文件（SMF）：单通道 Type 0，多通道 Type 1 + 独立速度轨 */
+function toMidiBytesByRecLayer(list) {
+    const by = new Map();
+    for (const e of list) {
+        const L = eventRecLayer(e);
+        if (!by.has(L)) by.set(L, []);
+        by.get(L).push(e);
+    }
+    const layers = [...by.keys()].sort((a, b) => a - b);
+    const tempoEv = [{ tick: 0, bytes: [0xff, 0x51, 0x03, 0x07, 0xa1, 0x20] }];
+    const trackBodies = [trackBytes(tempoEv)];
+    for (const L of layers) {
+        const chList = by.get(L).slice().sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
+        const drum = chList.some((e) => e.drum || (e.ch | 0) === 9);
+        const items = [metaTrackName(`录制 ${L + 1}${drum ? ' · 鼓' : ''}`)];
+        for (const e of chList) {
+            items.push({ tick: msToTick(e.ms), bytes: eventToChannelBytes(e, e.ch | 0) });
+        }
+        trackBodies.push(trackBytes(items));
+    }
+    const out = [...smfHeaderBytes(1, trackBodies.length, PPQ)];
+    for (const body of trackBodies) {
+        out.push(...chunk([0x4d, 0x54, 0x72, 0x6b], body));
+    }
+    return new Uint8Array(out);
+}
+
 export function toMidiBytes() {
     const list = recordingExportEvents();
+    if (recordingLayerCount(list) > 1) {
+        return toMidiBytesByRecLayer(list);
+    }
+    if (jianpuTrackGrouping(list) === 'smf') {
+        return toMidiBytesBySmfTrack(list);
+    }
     const byCh = new Map();
     for (const e of list) {
         const ch = e.ch | 0;
@@ -731,8 +983,10 @@ export function parseMidi(buffer) {
 
 export function loadPerformance(list) {
     stopPlayback();
+    clearPerformanceSlots();
     if (capturing) {
         capturing = false;
+        captureAppend = false;
         held.clear();
         lastProgram.clear();
     }
@@ -783,6 +1037,7 @@ export function isPlaying() {
 
 export function recordingElapsedMs() {
     if (!capturing) return performanceDurationMs();
+    if (isOverdubCapturing()) return Math.max(0, captureTimelineMs());
     return Math.max(0, performance.now() - startedAt);
 }
 
@@ -791,8 +1046,16 @@ export function playbackElapsedMs() {
     return Math.max(0, performance.now() - playStarted);
 }
 
+function anchorCaptureTimelineFromPlayback() {
+    if (!isOverdubCapturing() || !playing) return;
+    const t = captureTimelineAnchorMs + Math.max(0, playbackTimelineMs());
+    captureTimelineAnchorMs = Math.max(captureTimelineAnchorMs, t);
+    captureTimelineAnchorWall = performance.now();
+}
+
 export function stopPlayback(noteOff) {
     const was = playing;
+    if (was) anchorCaptureTimelineFromPlayback();
     playing = false;
     playGen++;
     if (playTimer) {
@@ -819,7 +1082,8 @@ export function stopPlayback(noteOff) {
 export function playPerformance(sink, onDone, opts = {}) {
     const noteAudible = typeof opts.noteAudible === 'function' ? opts.noteAudible : () => true;
     if (playing) stopPlayback();
-    const list = sortedEvents();
+    const base = playbackSlot ? playbackSlot.slice() : events.slice();
+    const list = base.sort((a, b) => a.ms - b.ms || a.ord - b.ord);
     if (!list.length) {
         if (onDone) onDone();
         return;
@@ -836,7 +1100,7 @@ export function playPerformance(sink, onDone, opts = {}) {
     let i = 0;
     const finish = () => {
         if (gen !== playGen) return;
-        playing = false;
+        anchorCaptureTimelineFromPlayback();
         playGen++;
         playTimer = 0;
         playTick = null;

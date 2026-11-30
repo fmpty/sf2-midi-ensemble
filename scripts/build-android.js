@@ -145,6 +145,7 @@ function prepareAndroidProject() {
     const args = [
         path.join(androidDir, 'gradlew.bat'),
         ':app:assembleDebug',
+        '--no-daemon',
         '--no-problems-report',
         '--init-script', path.join(ROOT, 'scripts', 'gradle-mirrors.gradle'),
     ];
