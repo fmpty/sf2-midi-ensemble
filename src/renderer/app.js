@@ -43,6 +43,9 @@ import {
     jianpuUsesRecordingLayers,
     summarizeRecordingLayers,
     overdubRevealTrackId,
+    computeJianpuLoopTilePeriods,
+    jianpuLoopTileSyncMs,
+    recordingLayerExportSummary,
     jianpuTimelineDurationMs,
     summarizePerformanceTracks,
     practiceIdForEvent,
@@ -118,6 +121,14 @@ function nextFrame() {
     return new Promise((resolve) => requestAnimationFrame(() => resolve()));
 }
 
+function jianpuScoreLoopTileOpts(events, tracks) {
+    if (!performancePlayLoopOn() || !jianpuUsesRecordingLayers(events)) return undefined;
+    const exclude = isOverdubCapturing() ? overdubRevealTrackId() : null;
+    const periods = computeJianpuLoopTilePeriods(events, tracks, exclude);
+    if (!periods.size) return undefined;
+    return { loopTilePeriods: periods };
+}
+
 function refreshJianpuScore({ live = false } = {}) {
     if (!liveJianpu) return;
     renderPracticeTrackPicker();
@@ -128,15 +139,24 @@ function refreshJianpuScore({ live = false } = {}) {
         return;
     }
     const events = getPerformanceEvents();
-  const layered = jianpuUsesRecordingLayers(events);
+    const layered = jianpuUsesRecordingLayers(events);
     const tracks = layered
         ? summarizeRecordingLayers(events)
         : summarizePerformanceTracks(events).filter((t) => t.noteOns > 0);
     const routeFn = (ch, drum) => routeForMidiChannel(ch, drum);
-    const dur = Math.max(JIANPU_TIMELINE_MIN_MS, jianpuTimelineDurationMs());
+    let dur = Math.max(JIANPU_TIMELINE_MIN_MS, jianpuTimelineDurationMs());
+    const tileOpts = jianpuScoreLoopTileOpts(events, tracks);
+    if (tileOpts?.loopTilePeriods?.size) {
+        const sync = jianpuLoopTileSyncMs(events);
+        dur = Math.max(dur, sync * 3);
+    }
+  const scoreOpts = tileOpts;
     if (capturing && live) {
         const reveal = overdubRevealTrackId();
-        const liveOpts = reveal ? { revealProgressTrackIds: [reveal] } : undefined;
+        const liveOpts = {
+            ...scoreOpts,
+            ...(reveal ? { revealProgressTrackIds: [reveal] } : {}),
+        };
         liveJianpu.updateLiveTimeline(
             events,
             tracks,
@@ -147,7 +167,7 @@ function refreshJianpuScore({ live = false } = {}) {
         );
         return;
     }
-    liveJianpu.loadMultiTrackTimeline(events, tracks, dur, routeFn);
+    liveJianpu.loadMultiTrackTimeline(events, tracks, dur, routeFn, scoreOpts || {});
 }
 
 function scheduleLiveJianpuRefresh() {
@@ -1713,6 +1733,11 @@ function abortPerformancePlayback() {
 /** 只缩放播放音符的力度，不写总音量，也不写通道音量 */
 let playbackVolume = 100;
 
+function performancePlayLoopOn() {
+    const el = document.getElementById('rec-play-loop');
+    return !!(el && el.checked);
+}
+
 function playbackVelocity(value) {
     const vel = Math.round((value & 127) * playbackVolume / 100);
     return Math.max(0, Math.min(127, vel));
@@ -1768,7 +1793,7 @@ function runPlayheadRaf() {
             playheadRaf = 0;
             return;
         }
-        const ms = isOverdubCapturing() || (isCapturing() && !isPlaying())
+        const ms = isOverdubCapturing()
             ? recordingElapsedMs()
             : isPlaying()
               ? playbackElapsedMs()
@@ -1783,6 +1808,7 @@ function runPlayheadRaf() {
 
 function updateRecUi() {
     const btnRec = document.getElementById('btn-rec');
+    const btnPlayRec = document.getElementById('btn-rec-play-rec');
     const btnPlay = document.getElementById('btn-rec-play');
     const btnExport = document.getElementById('btn-rec-export');
     const status = document.getElementById('rec-status');
@@ -1795,12 +1821,16 @@ function updateRecUi() {
     const canPlay = hasPlaybackSource() || playing;
     btnPlay.disabled = blockPlay || (!canPlay && !playing);
     btnPlay.textContent = playing ? '停止播放' : '播放';
+    if (btnPlayRec) {
+        btnPlayRec.disabled = !hasPlaybackSource() || (recording && !overdub) || playing;
+    }
     btnExport.disabled = recording || playing || !hasPerformance();
     if (recording && overdub) {
         const recT = recordingElapsedMs();
         if (playing) {
             const playT = playbackElapsedMs();
-            status.textContent = `边播边录 · 播放 ${clockText(playT)} · 录入 ${clockText(recT)}（可点停止播放，录制继续）`;
+            const loopHint = performancePlayLoopOn() ? ' · 循环' : '';
+            status.textContent = `边播边录${loopHint} · 播 ${clockText(playT)} · 录 ${clockText(recT)}（可停播，录继续）`;
         } else {
             status.textContent = `录制中 ${clockText(recT)}（播放已停，可随时再点播放）`;
         }
@@ -1813,7 +1843,8 @@ function updateRecUi() {
         if (!playheadRaf) runPlayheadRaf();
     } else if (playing) {
         const elapsed = playbackElapsedMs();
-        status.textContent = `播放中 ${clockText(elapsed)} / ${clockText(performanceDurationMs())}`;
+        const loopHint = performancePlayLoopOn() ? ' · 循环' : '';
+        status.textContent = `播放中${loopHint} ${clockText(elapsed)} / ${clockText(performanceDurationMs())}`;
         if (!playheadRaf) runPlayheadRaf();
     }
     else if (hasPerformance()) status.textContent = `已记录 ${clockText(performanceDurationMs())}，可播放或导出 MIDI`;
@@ -1896,8 +1927,7 @@ function bindPerformance() {
                 startRecording(routes, { append: true });
                 liveJianpu?.resetPlaybackCursor({ skipRender: true });
                 refreshJianpuScore({ live: true });
-                log('边播边录：已录轨不变，本次弹奏写入新轨（可多次追加）', 'info');
-                startPlaybackSession('同步录制结束');
+                log('追加录制新轨（不自动播放）；需要跟伴奏请点「播放并录制」', 'info');
             } else {
                 startRecording(routes);
                 liveJianpu?.resetPlaybackCursor({ skipRender: true });
@@ -1909,8 +1939,15 @@ function bindPerformance() {
         }
         updateRecUi();
     });
+    const loopChk = document.getElementById('rec-play-loop');
+    if (loopChk) {
+        loopChk.addEventListener('change', () => {
+            if (hasPerformance() || isCapturing()) refreshJianpuScore({ live: isCapturing() });
+        });
+    }
     const startPlaybackSession = (logMsg) => {
-        refreshJianpuScore();
+        const loop = performancePlayLoopOn();
+        refreshJianpuScore({ live: isCapturing() });
         showTab('play');
         liveJianpu?.resetPlaybackCursor();
         playPerformance(
@@ -1927,10 +1964,43 @@ function bindPerformance() {
                 log(logMsg || '播放结束', 'info');
                 updateRecUi();
             },
-            { noteAudible: (e) => !isPlaybackMutedForEvent(e) },
+            {
+                noteAudible: (e) => !isPlaybackMutedForEvent(e),
+                loop,
+            },
         );
         updateRecUi();
     };
+
+    const btnPlayRec = document.getElementById('btn-rec-play-rec');
+    if (btnPlayRec) {
+        btnPlayRec.addEventListener('click', () => {
+            if (isCapturing()) return;
+            if (isPlaying()) {
+                log('请先停止当前播放', 'warn');
+                return;
+            }
+            if (!engine.started) {
+                log('请先启动音频引擎', 'warn');
+                return;
+            }
+            if (!hasPerformance()) {
+                log('请先录一轨（如节拍/引导），再用「播放并录制」', 'warn');
+                return;
+            }
+            const routes = state.order.map((k) => state.routes[k]).filter(Boolean);
+            startRecording(routes, { append: true });
+            liveJianpu?.resetPlaybackCursor({ skipRender: true });
+            refreshJianpuScore({ live: true });
+            const loop = performancePlayLoopOn();
+            if (loop) {
+                log('播放并录制：循环=伴奏从头反复；当前新轨按圈铺开（周期取已录层最长）', 'info');
+            } else {
+                log('播放并录制：播完可继续录，也可再点播放', 'info');
+            }
+            startPlaybackSession('播放结束');
+        });
+    }
 
     btnPlay.addEventListener('click', () => {
         if (isCapturing() && !isOverdubCapturing()) return;
@@ -1949,15 +2019,20 @@ function bindPerformance() {
             return;
         }
         if (!hasPlaybackSource()) return;
+        const loop = performancePlayLoopOn();
         if (isOverdubCapturing()) {
-            log('播放伴奏（录制中，结束播放不会停录）', 'info');
+            log(loop ? '循环播放伴奏（录制继续）' : '播放伴奏（播完不停录）', 'info');
         } else {
-            log('播放：横屏可看多轨简谱；点左侧轨名可禁用该轨', 'info');
+            log(loop ? '循环播放' : '播放：点左侧轨名可静音该轨', 'info');
         }
         startPlaybackSession('播放结束');
     });
     btnExport.addEventListener('click', () => {
         if (!hasPerformance() || isCapturing() || isPlaying()) return;
+        const layers = recordingLayerExportSummary(getPerformanceEvents());
+        if (layers.length > 1) {
+            log(`导出多轨 MIDI（${layers.length} 轨）：${layers.join('、')}`, 'info');
+        }
         const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
         savePerformanceFile(`演奏-${stamp}.mid`);
     });

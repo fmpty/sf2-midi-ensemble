@@ -446,10 +446,43 @@ function applyRevealProgress(notes, ctx, trackId) {
     return list.filter((e) => (e.ms | 0) <= (cap | 0));
 }
 
-function notesForTrack(ctx, trackId) {
+/** 将 [0, period) 内的音符按周长平铺到 [msFrom, msTo) 可视窗 */
+function tileLoopNotesForWindow(notes, periodMs, msFrom, msTo) {
+    const src = notes || [];
+    const period = periodMs | 0;
+    if (!src.length || period <= 0 || msTo <= msFrom) return src;
+    const t0 = msFrom | 0;
+    const t1 = msTo | 0;
+    const out = [];
+    for (const n of src) {
+        const baseMs = n.ms | 0;
+        let k = Math.ceil((t0 - baseMs) / period);
+        if (k < 0) k = 0;
+        let ms = baseMs + k * period;
+        while (ms < t1) {
+            if (ms >= t0) {
+                out.push(ms === baseMs ? n : { ...n, ms });
+            }
+            k += 1;
+            ms = baseMs + k * period;
+        }
+    }
+    out.sort((a, b) => a.ms - b.ms || (a.ord | 0) - (b.ord | 0));
+    if (out.length > MAX_NOTES_PER_LANE) return out.slice(0, MAX_NOTES_PER_LANE);
+    return out;
+}
+
+function notesForTrack(ctx, trackId, miStart, miEnd) {
     const page = ctx?.pageNotesMap;
+    const period = ctx.loopTilePeriods?.get(trackId) | 0;
+    const tile = period > 0 && miStart != null && miEnd != null;
     let notes;
-    if (page?.has(trackId)) notes = page.get(trackId) || [];
+    if (tile) {
+        notes = buildTrackNotesList(ctx?.allEvents, trackId);
+        const msFrom = miStart * MEASURE_MS;
+        const msTo = miEnd * MEASURE_MS;
+        notes = tileLoopNotesForWindow(notes, period, msFrom, msTo);
+    } else if (page?.has(trackId)) notes = page.get(trackId) || [];
     else if (ctx?.notesByTrack?.has(trackId)) notes = ctx.notesByTrack.get(trackId);
     else notes = buildTrackNotesList(ctx?.allEvents, trackId);
     return applyRevealProgress(notes, ctx, trackId);
@@ -458,7 +491,11 @@ function notesForTrack(ctx, trackId) {
 function ensurePageNotesForMeasures(ctx, miStart, miEnd) {
     if (!ctx?.allEvents?.length || !ctx.playable?.length) return;
     const liveTail = ctx.live ? `|${ctx.allEvents.length}` : '';
-    const key = `${miStart}|${miEnd}${liveTail}`;
+    let tileKey = '';
+    if (ctx.loopTilePeriods?.size) {
+        tileKey = `|tile:${[...ctx.loopTilePeriods.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v}`).join(',')}`;
+    }
+    const key = `${miStart}|${miEnd}${liveTail}${tileKey}`;
     if (ctx._pageNotesKey === key && ctx.pageNotesMap) return;
     const msFrom = miStart * MEASURE_MS;
     const msTo = miEnd * MEASURE_MS;
@@ -660,7 +697,7 @@ export class LiveJianpuPanel {
     }
 
     _laneHeightForTrack(trackMeta, ctx, miStart, miEnd) {
-        const notes = notesForTrack(ctx, trackMeta.id);
+        const notes = notesForTrack(ctx, trackMeta.id, miStart, miEnd);
         const minH = LANE_BASE_H + LANE_ACC_HEADROOM;
         const labelH = this._estimateLaneLabelHeightPx(trackMeta.name);
         if (!notes.length) return Math.max(minH, labelH);
@@ -859,7 +896,7 @@ export class LiveJianpuPanel {
         const tracks = ctx.playable.slice(anchor.start, anchor.start + visibleCount);
 
         for (const t of tracks) {
-            const notes = notesForTrack(ctx, t.id);
+            const notes = notesForTrack(ctx, t.id, miStart, miEnd);
             const isRevealLane = ctx.revealProgressTrackIds?.has(t.id);
             if (!notes.length && !isRevealLane) continue;
             const pageNotes = notesInMeasureRange(notes, miStart, miEnd);
@@ -1126,7 +1163,7 @@ export class LiveJianpuPanel {
         this._syncMuteUi();
     }
 
-    loadMultiTrackTimeline(allEvents, trackMeta, durationMs, routeForChannel) {
+    loadMultiTrackTimeline(allEvents, trackMeta, durationMs, routeForChannel, opts = {}) {
         if (!this.lanesHost || !this.innerEl) return 0;
         const gen = ++this._loadGen;
         this._scoreCtx = null;
@@ -1160,6 +1197,7 @@ export class LiveJianpuPanel {
             return 0;
         }
 
+        const loopTile = opts.loopTilePeriods;
         this._scoreCtx = {
             gen,
             allEvents,
@@ -1167,6 +1205,7 @@ export class LiveJianpuPanel {
             dur,
             routeForChannel,
             live: false,
+            loopTilePeriods: loopTile?.size ? loopTile : null,
             notesByTrack: null,
             tonicByTrack: null,
             notesReady: true,
@@ -1190,6 +1229,8 @@ export class LiveJianpuPanel {
     updateLiveTimeline(allEvents, trackMeta, durationMs, routeForChannel, cursorMs = 0, opts = {}) {
         const revealIds = opts.revealProgressTrackIds;
         const revealSet = revealIds?.length ? new Set(revealIds) : null;
+        const loopTile = opts.loopTilePeriods;
+        const loopTileMap = loopTile instanceof Map && loopTile.size ? loopTile : null;
         if (!this.lanesHost || !this.innerEl) return 0;
         const enteringFromStatic = !!(this._scoreCtx && this._scoreCtx.live !== true);
         const extendingLive = !!(this._scoreCtx && this._scoreCtx.live === true);
@@ -1227,6 +1268,7 @@ export class LiveJianpuPanel {
                 revealProgressTrackIds: revealSet,
                 liveRevealMs: revealSet?.size ? cursor : null,
                 overdubMerged: !!opts.overdubMerged,
+                loopTilePeriods: loopTileMap,
                 notesByTrack: null,
                 tonicByTrack: null,
                 notesReady: true,
@@ -1270,6 +1312,7 @@ export class LiveJianpuPanel {
             revealProgressTrackIds: revealSet ?? this._scoreCtx.revealProgressTrackIds,
             liveRevealMs: revealSet?.size ? cursor : this._scoreCtx.liveRevealMs,
             overdubMerged: opts.overdubMerged != null ? !!opts.overdubMerged : this._scoreCtx.overdubMerged,
+            loopTilePeriods: loopTileMap ?? this._scoreCtx.loopTilePeriods,
             _pageNotesKey: '',
         };
         this.hasScore = true;

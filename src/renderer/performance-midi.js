@@ -36,9 +36,16 @@ let playGen = 0;
 let playStarted = 0;
 /** 正在由回放调度发 MIDI（与现场录入区分） */
 let playbackSinkDepth = 0;
-/** 边录边播：停播后录制时间轴从该毫秒继续走 */
-let captureTimelineAnchorMs = 0;
-let captureTimelineAnchorWall = 0;
+/** 边播边录：单调主时间轴 */
+let overdubMasterPlayBaseMs = 0;
+let overdubGapWallStart = 0;
+/** 循环播放（录制时按圈铺开当前轨；长度=已录层最长） */
+let activePlayLoop = false;
+let playLoopLengthMs = 0;
+let overdubLoopPass = 0;
+let overdubLoopLengthMs = 0;
+let overdubGapOffsetInPassMs = 0;
+const LOOP_LEN_MIN_MS = 400;
 
 export function enterPlaybackSink() {
     playbackSinkDepth++;
@@ -48,19 +55,131 @@ export function leavePlaybackSink() {
     playbackSinkDepth = Math.max(0, playbackSinkDepth - 1);
 }
 
-function captureTimelineMs() {
-    if (playing) {
-        return captureTimelineAnchorMs + Math.max(0, playbackTimelineMs());
+/** 循环一周长度：已录层（不含正在录的层）各轨最长末端对齐 */
+export function playbackLoopLengthMs(source) {
+    const list = source || [];
+    let max = 0;
+    for (const e of list) {
+        if (isOverdubCapturing() && eventRecLayer(e) === currentCaptureLayer) continue;
+        const end = e.ms | 0;
+        if (end > max) max = end;
     }
-    if (captureTimelineAnchorWall) {
-        return captureTimelineAnchorMs + Math.max(0, performance.now() - captureTimelineAnchorWall);
+    return Math.max(max, LOOP_LEN_MIN_MS);
+}
+
+/** 简谱循环铺开：与播放循环对齐的周长（边播边录优先用已冻结槽） */
+export function jianpuLoopTileSyncMs(events) {
+    if (isOverdubCapturing() && overdubLoopLengthMs > 0) return overdubLoopLengthMs;
+    return playbackLoopLengthMs(events);
+}
+
+function layerIdFromJianpuTrack(id) {
+    const m = /^layer-(\d+)$/.exec(String(id || ''));
+    return m ? (Number(m[1]) | 0) : null;
+}
+
+/**
+ * 已完成录制层每轨循环周期（简谱横向平铺）；excludeTrackId 一般为正在录的 layer-N。
+ */
+export function computeJianpuLoopTilePeriods(events, trackMetas, excludeTrackId = null) {
+    const list = resolvedPerformanceList(events);
+    const sync = jianpuLoopTileSyncMs(list);
+    const map = new Map();
+    for (const t of trackMetas || []) {
+        if (excludeTrackId && t.id === excludeTrackId) continue;
+        const layer = t.recLayer != null ? (t.recLayer | 0) : layerIdFromJianpuTrack(t.id);
+        if (layer == null || layer < 0) continue;
+        let ownMax = 0;
+        for (const e of list) {
+            if (eventRecLayer(e) !== layer) continue;
+            if (e.type !== 0x90 || e.b <= 0) continue;
+            const ms = e.ms | 0;
+            if (ms > ownMax) ownMax = ms;
+        }
+        if (!ownMax) continue;
+        const period = Math.max(sync, ownMax + 120, LOOP_LEN_MIN_MS);
+        map.set(t.id, period);
+    }
+    return map;
+}
+
+function overdubMasterMsNow() {
+    if (isOverdubCapturing() && activePlayLoop && overdubLoopLengthMs > 0) {
+        const loopLen = overdubLoopLengthMs;
+        if (playing) {
+            return overdubLoopPass * loopLen + Math.max(0, playbackTimelineMs());
+        }
+        if (overdubGapWallStart) {
+            return overdubLoopPass * loopLen + overdubGapOffsetInPassMs
+                + Math.max(0, performance.now() - overdubGapWallStart);
+        }
+        return Math.max(0, performance.now() - startedAt);
+    }
+    if (playing) {
+        return overdubMasterPlayBaseMs + Math.max(0, playbackTimelineMs());
+    }
+    if (overdubGapWallStart) {
+        return overdubMasterPlayBaseMs + Math.max(0, performance.now() - overdubGapWallStart);
     }
     return Math.max(0, performance.now() - startedAt);
 }
 
+function syncOverdubMasterBeforePlay() {
+    if (!isOverdubCapturing()) return;
+    if (activePlayLoop && overdubLoopLengthMs > 0) {
+        overdubLoopPass = 0;
+        overdubGapOffsetInPassMs = 0;
+        overdubMasterPlayBaseMs = 0;
+        overdubGapWallStart = 0;
+        return;
+    }
+    overdubMasterPlayBaseMs = Math.max(0, overdubMasterMsNow());
+    overdubGapWallStart = 0;
+}
+
+function syncOverdubMasterAfterPlay() {
+    if (!isOverdubCapturing()) return;
+    if (activePlayLoop && overdubLoopLengthMs > 0) {
+        overdubGapOffsetInPassMs = Math.max(0, playbackTimelineMs());
+        overdubGapWallStart = performance.now();
+        return;
+    }
+    overdubMasterPlayBaseMs = overdubMasterPlayBaseMs + Math.max(0, playbackTimelineMs());
+    overdubGapWallStart = performance.now();
+}
+
+function clearOverdubMasterClock() {
+    overdubMasterPlayBaseMs = 0;
+    overdubGapWallStart = 0;
+    overdubLoopPass = 0;
+    overdubLoopLengthMs = 0;
+    overdubGapOffsetInPassMs = 0;
+}
+
+function restartPlayLoop(sink) {
+    const hanging = playNotes;
+    playNotes = [];
+    for (const n of hanging) {
+        sink({
+            type: 0x80,
+            ch: n.ch,
+            a: n.note,
+            b: 0,
+            trk: n.trk,
+            drum: n.drum,
+            bank: { msb: 0, lsb: 0 },
+        });
+    }
+    if (isOverdubCapturing() && activePlayLoop) overdubLoopPass++;
+    playT0 = performance.now();
+    playClockPaused = 0;
+    playClockPauseStart = 0;
+    return 0;
+}
+
 function nowMs() {
     if (!capturing) return 0;
-    if (isOverdubCapturing()) return Math.max(0, captureTimelineMs());
+    if (isOverdubCapturing()) return Math.max(0, overdubMasterMsNow());
     return Math.max(0, performance.now() - startedAt);
 }
 
@@ -90,8 +209,7 @@ function mergedEventList() {
 function clearPerformanceSlots() {
     playbackSlot = null;
     captureSlot = null;
-    captureTimelineAnchorMs = 0;
-    captureTimelineAnchorWall = 0;
+    clearOverdubMasterClock();
 }
 
 export function layerJianpuId(layer) {
@@ -287,8 +405,7 @@ export function startRecording(routes, opts = {}) {
         playbackSlot = base.map((e) => ({ ...e }));
         captureSlot = [];
         currentCaptureLayer = maxRecLayerInList(base) + 1;
-        captureTimelineAnchorMs = 0;
-        captureTimelineAnchorWall = 0;
+        clearOverdubMasterClock();
         seq = 0;
         for (const e of base) {
             if ((e.ord | 0) >= seq) seq = (e.ord | 0) + 1;
@@ -376,12 +493,23 @@ export function jianpuUsesRecordingLayers(events) {
 export function jianpuTimelineDurationMs() {
     let max = performanceDurationMs();
     if (isOverdubCapturing()) {
-        max = Math.max(max, playbackSlotDurationMs(), recordingElapsedMs());
+        const loopTail = activePlayLoop && overdubLoopLengthMs > 0
+            ? (overdubLoopPass + 1) * overdubLoopLengthMs
+            : 0;
+        max = Math.max(
+            max,
+            playbackSlotDurationMs(),
+            loopTail,
+            overdubMasterMsNow() + JIANPU_TIMELINE_TAIL_MS,
+        );
     } else if (isCapturing()) {
-        max = Math.max(max, recordingElapsedMs());
+        max = Math.max(max, recordingElapsedMs() + JIANPU_TIMELINE_TAIL_MS);
     }
     return max;
 }
+
+/** 简谱录入时多留一小段空白，便于滚动跟拍 */
+const JIANPU_TIMELINE_TAIL_MS = 4000;
 
 export function jianpuTrackGrouping(events) {
     if (importedSmfMultiTrack) return 'smf';
@@ -745,6 +873,12 @@ function toMidiBytesBySmfTrack(list) {
 }
 
 /** 标准 MIDI 文件（SMF）：单通道 Type 0，多通道 Type 1 + 独立速度轨 */
+export function recordingLayerExportSummary(list) {
+    const layers = new Set();
+    for (const e of list || []) layers.add(eventRecLayer(e));
+    return [...layers].sort((a, b) => a - b).map((L) => `录制 ${L + 1}`);
+}
+
 function toMidiBytesByRecLayer(list) {
     const by = new Map();
     for (const e of list) {
@@ -771,9 +905,17 @@ function toMidiBytesByRecLayer(list) {
     return new Uint8Array(out);
 }
 
+/** 应用内多次录+播：按 recLayer 导出全部声部为一首多轨 SMF */
+function shouldExportByRecLayer(list) {
+    if (!list?.length) return false;
+    if (importedSmfMultiTrack) return false;
+    if (recordingLayerCount(list) > 1) return true;
+    return list.some((e) => e.recLayer != null || (e.jianpuLane && String(e.jianpuLane).startsWith('layer-')));
+}
+
 export function toMidiBytes() {
     const list = recordingExportEvents();
-    if (recordingLayerCount(list) > 1) {
+    if (shouldExportByRecLayer(list)) {
         return toMidiBytesByRecLayer(list);
     }
     if (jianpuTrackGrouping(list) === 'smf') {
@@ -1037,7 +1179,7 @@ export function isPlaying() {
 
 export function recordingElapsedMs() {
     if (!capturing) return performanceDurationMs();
-    if (isOverdubCapturing()) return Math.max(0, captureTimelineMs());
+    if (isOverdubCapturing()) return Math.max(0, overdubMasterMsNow());
     return Math.max(0, performance.now() - startedAt);
 }
 
@@ -1046,17 +1188,12 @@ export function playbackElapsedMs() {
     return Math.max(0, performance.now() - playStarted);
 }
 
-function anchorCaptureTimelineFromPlayback() {
-    if (!isOverdubCapturing() || !playing) return;
-    const t = captureTimelineAnchorMs + Math.max(0, playbackTimelineMs());
-    captureTimelineAnchorMs = Math.max(captureTimelineAnchorMs, t);
-    captureTimelineAnchorWall = performance.now();
-}
-
 export function stopPlayback(noteOff) {
     const was = playing;
-    if (was) anchorCaptureTimelineFromPlayback();
+    if (was && isOverdubCapturing()) syncOverdubMasterAfterPlay();
     playing = false;
+    activePlayLoop = false;
+    playLoopLengthMs = 0;
     playGen++;
     if (playTimer) {
         clearTimeout(playTimer);
@@ -1077,10 +1214,11 @@ export function stopPlayback(noteOff) {
 /**
  * @param {(e: object) => void} sink
  * @param {() => void} [onDone]
- * @param {{ noteAudible?: (e: object) => boolean }} [opts]
+ * @param {{ noteAudible?: (e: object) => boolean, loop?: boolean }} [opts]
  */
 export function playPerformance(sink, onDone, opts = {}) {
     const noteAudible = typeof opts.noteAudible === 'function' ? opts.noteAudible : () => true;
+    const loopPlay = !!opts.loop;
     if (playing) stopPlayback();
     const base = playbackSlot ? playbackSlot.slice() : events.slice();
     const list = base.sort((a, b) => a.ms - b.ms || a.ord - b.ord);
@@ -1088,6 +1226,16 @@ export function playPerformance(sink, onDone, opts = {}) {
         if (onDone) onDone();
         return;
     }
+    activePlayLoop = loopPlay;
+    playLoopLengthMs = loopPlay ? playbackLoopLengthMs(list) : 0;
+    if (isOverdubCapturing() && loopPlay) {
+        overdubLoopLengthMs = playbackLoopLengthMs(playbackSlot || base);
+        overdubLoopPass = 0;
+        overdubGapOffsetInPassMs = 0;
+    } else if (!loopPlay) {
+        overdubLoopLengthMs = 0;
+    }
+    if (isOverdubCapturing()) syncOverdubMasterBeforePlay();
     playing = true;
     const gen = ++playGen;
     suppress = true;
@@ -1097,10 +1245,14 @@ export function playPerformance(sink, onDone, opts = {}) {
     playClockPaused = 0;
     playClockPauseStart = 0;
     const banks = new Map();
+    const loopLen = playLoopLengthMs;
     let i = 0;
     const finish = () => {
         if (gen !== playGen) return;
-        anchorCaptureTimelineFromPlayback();
+        if (isOverdubCapturing()) syncOverdubMasterAfterPlay();
+        playing = false;
+        activePlayLoop = false;
+        playLoopLengthMs = 0;
         playGen++;
         playTimer = 0;
         playTick = null;
@@ -1158,10 +1310,19 @@ export function playPerformance(sink, onDone, opts = {}) {
             }
         }
         if (gen !== playGen) return;
-        if (i < list.length) {
+        const hitLoopEnd = loopPlay && loopLen > 0 && elapsed >= loopLen;
+        if (!hitLoopEnd && i < list.length) {
             const wait = Math.max(0, list[i].ms - elapsed);
             playTimer = setTimeout(step, Math.min(wait, 40));
-        } else finish();
+            return;
+        }
+        if (loopPlay) {
+            banks.clear();
+            i = restartPlayLoop(sink);
+            playTimer = setTimeout(step, 40);
+            return;
+        }
+        finish();
     };
     step();
 }
