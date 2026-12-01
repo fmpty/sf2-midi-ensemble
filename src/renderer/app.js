@@ -18,6 +18,7 @@ import { logMidiDeviceScanDiagnostics } from './device-scan-log.js';
 import { midiTrace, setMidiDebugSink, MIDI_DEBUG } from './midi-debug.js';
 import {
     installPerformanceCapture,
+    setResolveRouteForCapture,
     startRecording,
     stopRecording,
     isCapturing,
@@ -60,6 +61,7 @@ import {
     markPlaybackProgramApplied,
     markPlaybackProgramFromEvent,
     setLiveRouteProgramHook,
+    setLiveRouteForRouteHook,
     overdubLiveCaptureChannel,
     invalidatePlaybackProgramOnChannel,
     recordingLayerProgramSnapshot,
@@ -67,6 +69,7 @@ import {
     willPlayAccompanimentAsSmfTape,
 } from './performance-midi.js';
 import { restoreLayerTapeOnEngine } from './layer-engine-sync.js';
+import { ensureLiveRouteProgram, invalidateLiveRouteProgram } from './recording-layers.js';
 import {
     dedupeDevices,
     deviceMac,
@@ -232,6 +235,7 @@ function swapEngine(next) {
     if (hub) hub.engine = next;
     if (vkb) vkb.engine = next;
     installPerformanceCapture(next);
+    setResolveRouteForCapture((ch) => routeForChannel(ch | 0));
 }
 
 async function initRuntime() {
@@ -303,15 +307,48 @@ function usedChannels(excludeKey) {
     return set;
 }
 
-function pickChannel(route) {
-    if (route && route.channel != null) return route.channel;
-    const used = usedChannels(route && route.key);
+function pickUnusedChannel(excludeKey) {
+    const used = usedChannels(excludeKey);
     for (let c = 0; c < MAX_CHANNELS; c++) {
         if (c === 9) continue; // 保留给打击乐
         if (!used.has(c)) return c;
     }
     for (let c = 0; c < MAX_CHANNELS; c++) if (!used.has(c)) return c;
     return 0;
+}
+
+function pickChannel(route) {
+    if (route && route.channel != null) return route.channel;
+    return pickUnusedChannel(route && route.key);
+}
+
+/**  melodic 路由避免同占一个合成器通道（打击乐共享 ch9） */
+function dedupeMidiRouteChannels() {
+    let changed = false;
+    const used = new Set();
+    for (const key of state.order) {
+        const r = state.routes[key];
+        if (!r || r.kind !== 'midi') continue;
+        if (r.isDrum) {
+            if ((r.channel | 0) !== 9) {
+                r.channel = 9;
+                changed = true;
+            }
+            used.add(9);
+            continue;
+        }
+        let ch = r.channel | 0;
+        if (ch === 9 || used.has(ch)) {
+            const next = pickUnusedChannel(r.key);
+            if (next !== ch) {
+                ch = next;
+                r.channel = ch;
+                changed = true;
+            }
+        }
+        used.add(ch);
+    }
+    return changed;
 }
 
 function effectiveMuted(route) {
@@ -376,8 +413,7 @@ function syncEngineProgramForChannel(ch) {
     const route = routeForChannel(c) || primaryInputRoute();
     if (!route || !engine?.started) return;
     route.muted = effectiveMuted(route);
-    if (isOverdubCapturing()) {
-    }
+    ensureLiveRouteProgram(route, applyRecordedProgramPatch);
     engine.applyRoute({ ...route, channel: c });
     invalidatePlaybackProgramOnChannel(c);
     if (!shouldDeferTapeRestore()) restoreRecordedLayerProgramsOnEngine();
@@ -400,6 +436,8 @@ function syncAllEngineRoutes() {
 function applyRoute(route) {
     if (!engine.started) return;
     route.muted = effectiveMuted(route);
+    invalidateLiveRouteProgram(route.channel | 0);
+    ensureLiveRouteProgram(route, applyRecordedProgramPatch);
     captureRouteProgram(route);
     if (isOverdubCapturing()) {
         const cap = overdubLiveCaptureChannel();
@@ -418,11 +456,15 @@ function applyRoute(route) {
     if (!isCapturing()) restoreRecordedLayerProgramsOnEngine();
 }
 
-/** HID 仅连接（statusCode 2）时 route.online 可能仍为 false，原生仍要收到 setRoutes */
+/**
+ * 原生 deliver 按 deviceId/bt# 查表，未入表的设备会走 ensureDefaultRoute（固定 ch0、默认音色）。
+ * 界面上的通道号只是 JS 路由字段，不等于原生表已含该 MAC 或该 channel 已写入乐器。
+ */
 function midiRouteNativeEligible(r) {
     if (r.kind !== 'midi' || !r.deviceId) return false;
-    if (r.online !== false) return true;
     const mac = normalizeMac(r.deviceMac) || macFromDeviceId(r.deviceId);
+    if (hub?.isDeviceRecentlyActive?.(r.deviceId, mac)) return true;
+    if (r.online !== false) return true;
     if (!mac || !hub?.devices?.length) return false;
     return hub.devices.some((d) => {
         if (normalizeMac(deviceMac(d)) !== mac) return false;
@@ -436,7 +478,14 @@ function pushRoutesToNative() {
     if (!engine.native || !engine.setRoutes) return;
     clearTimeout(routePushTimer);
     routePushTimer = setTimeout(() => {
-        engine.setRoutes(Object.values(state.routes).filter(midiRouteNativeEligible));
+        const list = Object.values(state.routes).filter(midiRouteNativeEligible);
+        if (engine.started) {
+            for (const r of list) {
+                r.muted = effectiveMuted(r);
+                engine.applyRoute(r);
+            }
+        }
+        engine.setRoutes(list);
     }, 60);
 }
 
@@ -463,6 +512,7 @@ function applyAllRoutes() {
     for (const r of Object.values(state.routes)) {
         if (!r) continue;
         r.muted = effectiveMuted(r);
+        ensureLiveRouteProgram(r, applyRecordedProgramPatch);
         engine.applyRoute(r);
     }
     pushRoutesToNative();
@@ -560,9 +610,8 @@ function claimOrUpdateRouteFromMidiDevice(deviceId, deviceMacHint) {
     const route = ensureRouteForMac(id, mac);
     if (!route) return null;
 
-    let changed = false;
-    // 在线只由 syncDevices + portOpen 决定，勿因 MIDI 误报「已连接」（与库乐队：只看会话/端口是否真正打开一致）
     const dev = hub?.devices?.find((d) => normalizeMac(deviceMac(d)) === mac);
+    let changed = false;
     if (dev?.name && route.name !== dev.name) {
         route.name = dev.name;
         changed = true;
@@ -579,6 +628,7 @@ function claimOrUpdateRouteFromMidiDevice(deviceId, deviceMacHint) {
 /** 在线只跟原生 devices[]（portOpen）一致；不断开时的误报由 MidiBridge 层保证 */
 function routeOnlineFromScan(id, mac, onlineIds, onlineMacs) {
     if ((id && onlineIds.has(id)) || (mac && onlineMacs.has(mac))) return true;
+    if (hub?.isDeviceRecentlyActive?.(id, mac)) return true;
     return false;
 }
 
@@ -806,10 +856,13 @@ function syncDevices(list, opts = {}) {
         }
         state.routes[VIRTUAL_KEY].online = true;
 
+        if (dedupeMidiRouteChannels()) changed = true;
+
         if (changed) {
             persistDeviceProfilesFromRoutes();
             saveConfig();
-            pushRoutesToNative();
+            if (engine.started) applyAllRoutes();
+            else pushRoutesToNative();
         }
 
         if (isNativeMidiAvailable()) {
@@ -1615,6 +1668,7 @@ async function loadConfig() {
     if (cfg.order) state.order = cfg.order;
     if (cfg.deviceProfiles) state.deviceProfiles = cfg.deviceProfiles;
     importLegacyRouteProfiles(cfg.routes);
+    if (dedupeMidiRouteChannels()) saveConfig();
     if (cfg.master) state.master = cfg.master;
     if (state.master.lowLatency == null) state.master.lowLatency = true;
     if (cfg.keyboardEnabled != null) state.keyboardEnabled = cfg.keyboardEnabled;
@@ -2430,7 +2484,14 @@ export async function startApp() {
 async function main() {
     installNoteLeakGuard(engine, (msg) => log(msg, 'info'));
     installPerformanceCapture(engine);
-    setLiveRouteProgramHook((ch) => syncEngineProgramForChannel(ch));
+    setResolveRouteForCapture((ch) => routeForChannel(ch | 0));
+    setLiveRouteProgramHook((ch) => {
+        const route = routeForChannel(ch | 0);
+        if (route) ensureLiveRouteProgram(route, applyRecordedProgramPatch);
+    });
+    setLiveRouteForRouteHook((route) => {
+        if (route) ensureLiveRouteProgram(route, applyRecordedProgramPatch);
+    });
     const ids = ['btn-start', 'start-overlay', 'status-audio', 'audio-dot', 'master-volume', 'master-volume-val',
         'voice-cap', 'voice-cap-val', 'bank-list', 'bank-count', 'btn-load-bank', 'device-list', 'btn-rescan',
         'btn-reset', 'kbd-toggle', 'piano', 'btn-oct-down', 'btn-oct-up', 'btn-piano-fold',

@@ -275,17 +275,29 @@ export class NativeSynthEngine {
     setRoutes(routes) {
         const p = nativeSynthPlugin();
         if (!p) return;
-        const list = routes.map((r) => ({
-            deviceId: r.deviceId,
-            mac: r.deviceMac || '',
-            channel: clampCh(r.channel),
-            transpose: r.transpose,
-            velocityGain: r.velocityGain,
-            velocityCurve: r.velocityCurve,
-            muted: !!r.muted,
-            enabled: r.enabled !== false,
-            allowProgramChange: !!r.allowProgramChange,
-        }));
+        const list = routes.map((r) => {
+            let bankIndex = 0;
+            if (r.soundBankId) {
+                const hit = String(r.soundBankId).match(/^native(\d+)$/);
+                if (hit) bankIndex = parseInt(hit[1], 10);
+            }
+            return {
+                deviceId: r.deviceId,
+                mac: r.deviceMac || '',
+                channel: clampCh(r.channel),
+                transpose: r.transpose,
+                velocityGain: r.velocityGain,
+                velocityCurve: r.velocityCurve,
+                muted: !!r.muted,
+                enabled: r.enabled !== false,
+                allowProgramChange: !!r.allowProgramChange,
+                program: r.isDrum ? r.drumProgram : r.program,
+                isDrum: !!r.isDrum,
+                bankIndex,
+                bank: ((r.bankMSB || 0) << 7) | (r.bankLSB || 0),
+                volume: r.muted ? 0 : r.volume,
+            };
+        });
         p.setRoutes({ routes: JSON.stringify(list) }).catch(() => {});
         let wet = 0;
         let n = 0;

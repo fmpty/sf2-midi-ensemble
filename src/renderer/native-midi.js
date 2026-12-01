@@ -13,7 +13,7 @@ import { deviceMac, macFromDeviceId, normalizeMac } from './device-id.js';
 import { midiLayerLog, MIDI_LAYER_LOG_REV } from './midi-layer-log.js';
 import { midiTrace } from './midi-debug.js';
 import { trackFromRouteMidi } from './note-leak-guard.js';
-import { captureNativePlayed } from './performance-midi.js';
+import { captureNativePlayed, ensureLiveProgramForRoute } from './performance-midi.js';
 
 export function nativeMidiPlugin() {
     if (typeof window === 'undefined') return null;
@@ -424,6 +424,9 @@ export class NativeMidiHub {
         this.onRawMidi(id, macHint);
         const route = this.resolveRoute(id);
         if (!routeAcceptsMidiInput(route)) return;
+        const status = data[0] | 0;
+        const isNoteOn = ((status & 0xf0) === 0x90 && data.length >= 3 && (data[2] | 0) > 0);
+        if (isNoteOn) ensureLiveProgramForRoute(route);
         // played=true：原生已发声；离线路由已从 setRoutes 剔除，此处不应再亮 UI
         if (ev.played) {
             trackFromRouteMidi(route, data, { applyTranspose: true });

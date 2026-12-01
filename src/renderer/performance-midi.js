@@ -3,6 +3,14 @@
  * 多出来的通道（超过 16）写在分轨名称 ch-N 里，本应用导入时能还原。
  */
 import { transformVelocity } from './midi.js';
+import {
+    captureLayerForRoute,
+    captureMidiChannelForLayer,
+    isMultiControllerCaptureActive,
+    multiControllerActiveLayers,
+    programSeedEventsForLayer,
+    resetMultiControllerCapture,
+} from './multi-controller-capture.js';
 import { recordingPlaybackLikeSmf, syncRecordingToSmfTracks } from './recording-smf-sync.js';
 import {
     beginPlaybackProgramGuards,
@@ -423,16 +431,26 @@ export function recordingLayerCount(events) {
     const set = new Set();
     for (const e of events || []) set.add(eventRecLayer(e));
     if (isOverdubCapturing()) set.add(currentCaptureLayer);
+    else if (isMultiControllerCaptureActive()) {
+        for (const L of multiControllerActiveLayers()) set.add(L | 0);
+    }
     return set.size;
 }
 
-function stampRecLayer(ev) {
+let resolveRouteForCaptureCh = null;
+
+export function setResolveRouteForCapture(fn) {
+    resolveRouteForCaptureCh = typeof fn === 'function' ? fn : null;
+}
+
+function stampRecLayer(ev, layerIndex = currentCaptureLayer) {
     if (!capturing) return;
-    ev.recLayer = currentCaptureLayer;
-    ev.jianpuLane = layerJianpuId(currentCaptureLayer);
+    const L = layerIndex | 0;
+    ev.recLayer = L;
+    ev.jianpuLane = layerJianpuId(L);
     if (importedSmfMultiTrack || events.some((e) => e.trk != null)) {
-        ev.trk = currentCaptureLayer;
-        const name = recordingLayerTrackName(currentCaptureLayer, events);
+        ev.trk = L;
+        const name = recordingLayerTrackName(L, events);
         if (name) ev.trkName = name;
     }
 }
@@ -469,11 +487,12 @@ function keyOf(ch, note) {
     return `${ch | 0}:${note | 0}`;
 }
 
-function push(ev) {
+function push(ev, layerIndex) {
     ev.ord = seq++;
     if (capturing) {
-        stampRecLayer(ev);
-        stampNoteInstrument(ev, currentCaptureLayer);
+        const L = layerIndex != null ? (layerIndex | 0) : currentCaptureLayer;
+        stampRecLayer(ev, L);
+        stampNoteInstrument(ev, L);
     }
     if (playbackSlot && captureSlot) {
         captureSlot.push(ev);
@@ -483,33 +502,70 @@ function push(ev) {
     events.push(ev);
 }
 
-function pushNoteOn(ch, note, vel) {
+function pushNoteOn(ch, note, vel, layerIndex) {
     const n = Math.max(0, Math.min(127, note | 0));
     const v = Math.max(1, Math.min(127, vel | 0));
     held.add(keyOf(ch, n));
-    push({ ms: nowMs(), live: true, ch: ch | 0, type: 0x90, a: n, b: v });
+    push({ ms: nowMs(), live: true, ch: ch | 0, type: 0x90, a: n, b: v }, layerIndex);
 }
 
-function pushNoteOff(ch, note) {
+function pushNoteOff(ch, note, layerIndex) {
     const n = Math.max(0, Math.min(127, note | 0));
     held.delete(keyOf(ch, n));
-    push({ ms: nowMs(), live: true, ch: ch | 0, type: 0x80, a: n, b: 0 });
+    push({ ms: nowMs(), live: true, ch: ch | 0, type: 0x80, a: n, b: 0 }, layerIndex);
 }
 
-/** 边播边录：按键前先恢复当前路由音色（避免伴奏 Program 盖住新轨） */
+function seedLayerProgramEventsIfNeeded(layer) {
+    const patches = buildLayerProgramPatches(events);
+    if (patches.get(layer | 0)?.ready) return;
+    const ms = nowMs();
+    for (const pe of programSeedEventsForLayer(layer, ms, true)) {
+        push(pe, layer);
+    }
+}
+
+function layerAndChannelForRoute(route, inputCh) {
+    if (!isMultiControllerCaptureActive() || !route) {
+        return { layer: currentCaptureLayer, ch: liveCaptureChannel(inputCh | 0) };
+    }
+    const layer = captureLayerForRoute(route, events);
+    seedLayerProgramEventsIfNeeded(layer);
+    const ch = captureMidiChannelForLayer(layer, inputCh | 0);
+    return { layer, ch };
+}
+
+/** 与回放 noteOn 前 takePlaybackLayerProgram 相同：现场按通道/按路由写 Program */
 let liveRouteProgramHook = null;
+let liveRouteForRouteHook = null;
 
 export function setLiveRouteProgramHook(fn) {
     liveRouteProgramHook = typeof fn === 'function' ? fn : null;
 }
 
+export function setLiveRouteForRouteHook(fn) {
+    liveRouteForRouteHook = typeof fn === 'function' ? fn : null;
+}
+
 function touchLiveRouteProgram(ch) {
-    if (!isOverdubCapturing() || !liveRouteProgramHook) return;
+    if (!liveRouteProgramHook) return;
     try {
         liveRouteProgramHook(ch | 0);
     } catch (_) {
         /* ignore */
     }
+}
+
+function touchLiveRouteByRoute(route) {
+    if (!liveRouteForRouteHook || !route) return;
+    try {
+        liveRouteForRouteHook(route);
+    } catch (_) {
+        /* ignore */
+    }
+}
+
+export function ensureLiveProgramForRoute(route) {
+    touchLiveRouteByRoute(route);
 }
 
 export function installPerformanceCapture(engine) {
@@ -521,17 +577,35 @@ export function installPerformanceCapture(engine) {
     /** 仅在录入时改写通道；回放磁带必须用事件里的 ch（否则伴奏 ch9 会被拉到 monitor ch0） */
     const outCh = (ch) => (shouldCapture() ? liveCaptureChannel(ch) : (ch | 0));
     engine.noteOn = (ch, n, v) => {
-        const capCh = outCh(ch);
+        if ((v | 0) > 0) touchLiveRouteProgram(ch | 0);
+        let capCh = outCh(ch);
+        let layer;
         if (shouldCapture()) {
-            touchLiveRouteProgram(capCh);
-            if ((v | 0) > 0) pushNoteOn(capCh, n, v);
-            else pushNoteOff(capCh, n);
+            const route = resolveRouteForCaptureCh?.(ch | 0);
+            if (isMultiControllerCaptureActive() && route) {
+                const mapped = layerAndChannelForRoute(route, ch | 0);
+                layer = mapped.layer;
+                capCh = mapped.ch;
+            } else {
+                touchLiveRouteProgram(capCh);
+            }
+            if ((v | 0) > 0) pushNoteOn(capCh, n, v, layer);
+            else pushNoteOff(capCh, n, layer);
         }
         noteOn(capCh, n, v);
     };
     engine.noteOff = (ch, n) => {
-        const capCh = outCh(ch);
-        if (shouldCapture()) pushNoteOff(capCh, n);
+        let capCh = outCh(ch);
+        let layer;
+        if (shouldCapture()) {
+            const route = resolveRouteForCaptureCh?.(ch | 0);
+            if (isMultiControllerCaptureActive() && route) {
+                const mapped = layerAndChannelForRoute(route, ch | 0);
+                layer = mapped.layer;
+                capCh = mapped.ch;
+            }
+            pushNoteOff(capCh, n, layer);
+        }
         noteOff(capCh, n);
     };
     engine.sendMessage = (bytes, offset = 0) => {
@@ -564,8 +638,8 @@ export function installPerformanceCapture(engine) {
 /** 原生层已直接发声、没有经过 engine.noteOn 的 MIDI */
 export function captureNativePlayed(route, data) {
     if (!shouldCapture() || !route || !data || !data.length) return;
-    const ch = liveCaptureChannel(route.channel);
-    if (isOverdubCapturing()) touchLiveRouteProgram(ch);
+    touchLiveRouteByRoute(route);
+    const { layer, ch } = layerAndChannelForRoute(route, route.channel);
     const status = data[0] | 0;
     if (status >= 0xf0) return;
     const type = status & 0xf0;
@@ -573,16 +647,16 @@ export function captureNativePlayed(route, data) {
         let note = data[1] | 0;
         if (route.transpose) note += route.transpose | 0;
         const vel = type === 0x80 ? 0 : transformVelocity(data[2], route);
-        if (vel > 0) pushNoteOn(ch, note, vel);
-        else pushNoteOff(ch, note);
+        if (vel > 0) pushNoteOn(ch, note, vel, layer);
+        else pushNoteOff(ch, note, layer);
         return;
     }
     if (type === 0xb0 && data.length >= 3) {
-        push({ ms: nowMs(), live: true, ch, type, a: data[1] & 127, b: data[2] & 127 });
+        push({ ms: nowMs(), live: true, ch, type, a: data[1] & 127, b: data[2] & 127 }, layer);
     } else if (type === 0xe0 && data.length >= 3) {
-        push({ ms: nowMs(), live: true, ch, type, a: data[1] & 127, b: data[2] & 127 });
+        push({ ms: nowMs(), live: true, ch, type, a: data[1] & 127, b: data[2] & 127 }, layer);
     } else if (type === 0xc0 && route.allowProgramChange && data.length >= 2) {
-        push({ ms: nowMs(), live: true, ch, type, a: data[1] & 127, b: 0, drum: !!route.isDrum });
+        push({ ms: nowMs(), live: true, ch, type, a: data[1] & 127, b: 0, drum: !!route.isDrum }, layer);
     }
 }
 
@@ -593,12 +667,12 @@ function rememberProgram(route) {
     return { ch, program: program & 127, sig };
 }
 
-function writeProgram(route, ms, live, chOverride = null) {
+function writeProgram(route, ms, live, chOverride = null, layerIndex) {
     const { ch: routeCh, program } = rememberProgram(route);
     const ch = chOverride != null ? (chOverride | 0) : routeCh;
-    push({ ms, live, ch, type: 0xb0, a: 0, b: route.bankMSB & 127 });
-    push({ ms, live, ch, type: 0xb0, a: 32, b: route.bankLSB & 127 });
-    push({ ms, live, ch, type: 0xc0, a: program, b: 0, drum: !!route.isDrum });
+    push({ ms, live, ch, type: 0xb0, a: 0, b: route.bankMSB & 127 }, layerIndex);
+    push({ ms, live, ch, type: 0xb0, a: 32, b: route.bankLSB & 127 }, layerIndex);
+    push({ ms, live, ch, type: 0xc0, a: program, b: 0, drum: !!route.isDrum }, layerIndex);
 }
 
 export function captureRouteProgram(route) {
@@ -607,8 +681,16 @@ export function captureRouteProgram(route) {
     const { ch: routeCh, sig } = rememberProgram(route);
     if (lastProgram.get(routeCh) === sig) return;
     lastProgram.set(routeCh, sig);
-    const capCh = liveCaptureChannel(route.channel | 0);
-    writeProgram(route, nowMs(), true, capCh);
+    let layer;
+    let capCh;
+    if (isMultiControllerCaptureActive()) {
+        const mapped = layerAndChannelForRoute(route, route.channel | 0);
+        layer = mapped.layer;
+        capCh = mapped.ch;
+    } else {
+        capCh = liveCaptureChannel(route.channel | 0);
+    }
+    writeProgram(route, nowMs(), true, capCh, layer);
 }
 
 export function startRecording(routes, opts = {}) {
@@ -625,6 +707,7 @@ export function startRecording(routes, opts = {}) {
         lastProgram.clear();
         seq = 0;
         startedAt = performance.now();
+        resetMultiControllerCapture(true);
     } else if (!events.length) {
         captureAppend = false;
         return startRecording(routes, { append: false });
@@ -644,6 +727,7 @@ export function startRecording(routes, opts = {}) {
             if ((e.ord | 0) >= seq) seq = (e.ord | 0) + 1;
         }
         startedAt = performance.now();
+        resetMultiControllerCapture(false);
     }
     const seen = new Set();
     let primaryRoute = null;
@@ -653,11 +737,15 @@ export function startRecording(routes, opts = {}) {
         if (!primaryRoute) primaryRoute = r;
     }
     const baseForCh = append ? (playbackSlot || sortedEvents()) : [];
+    capturing = true;
+    if (isMultiControllerCaptureActive()) {
+        setMonitorChannel(null);
+        return;
+    }
     const plan = primaryRoute
         ? planLayerStart(primaryRoute, baseForCh, currentCaptureLayer, { append })
         : { channel: 0 };
     const captureCh = plan.channel | 0;
-    capturing = true;
     for (const r of routes || []) {
         if (!r || r.enabled === false) continue;
         if (r.kind !== 'midi' && r.kind !== 'virtual') continue;
@@ -684,6 +772,7 @@ export function stopRecording() {
     clearPerformanceSlots();
     capturing = false;
     captureAppend = false;
+    resetMultiControllerCapture(false);
 }
 
 function sortedEvents() {

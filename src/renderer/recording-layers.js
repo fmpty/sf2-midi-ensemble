@@ -259,6 +259,33 @@ export function invalidatePlaybackProgramOnChannel(ch) {
     activeChSig.delete(ch | 0);
 }
 
+/** 与回放 activeChSig 相同语义：现场每路由 snapshot，首音前写 Program */
+/** @type {Map<number, string>} */
+const liveUiChSig = new Map();
+
+/** @param {(ch: number, patch: object) => void} applyPatch 一般接 applyRecordedProgramPatch */
+export function ensureLiveRouteProgram(route, applyPatch) {
+    if (!route || typeof applyPatch !== 'function') return;
+    const snap = snapshotFromRoute(route, route.channel | 0);
+    const ch = snap.ch | 0;
+    const patch = {
+        ready: true,
+        drum: snap.drum,
+        msb: snap.msb,
+        lsb: snap.lsb,
+        program: snap.program,
+        ch,
+    };
+    const sig = programPatchSig(ch, patch);
+    if (liveUiChSig.get(ch) === sig) return;
+    applyPatch(ch, patch);
+    liveUiChSig.set(ch, sig);
+}
+
+export function invalidateLiveRouteProgram(ch) {
+    liveUiChSig.delete(ch | 0);
+}
+
 export function recordingLayerProgramSnapshot(events) {
     const patches = buildLayerProgramPatches(events);
     const out = [];

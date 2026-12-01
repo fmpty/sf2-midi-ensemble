@@ -143,6 +143,12 @@ public class SynthBridgePlugin extends Plugin {
         boolean muted;
         boolean enabled = true;
         boolean allowProgramChange;
+        int program;
+        boolean isDrum;
+        int bankIndex;
+        int bank;
+        float volume = 1f;
+        int appliedProgramSig = Integer.MIN_VALUE;
     }
 
     @Override
@@ -177,7 +183,7 @@ public class SynthBridgePlugin extends Plugin {
         int status = msg[offset] & 0xff;
         if (status >= 0xf0) return false; // 系统消息（时钟等）不处理
         int type = status & 0xf0;
-        int ch = r.channel & 15;
+        int ch = clampChannel(r.channel);
         if (type == 0x90 || type == 0x80) {
             if (count < 3) return false;
             int note = msg[offset + 1] & 0x7f;
@@ -186,6 +192,7 @@ public class SynthBridgePlugin extends Plugin {
             if (note < 0) note = 0;
             if (note > 127) note = 127;
             if (vel > 0) {
+                applyRouteProgramIfNeeded(r, ch);
                 nativeNoteOff(ch, note);
                 nativeNoteOn(ch, note, vel);
             } else nativeNoteOff(ch, note);
@@ -206,6 +213,26 @@ public class SynthBridgePlugin extends Plugin {
             return true;
         }
         return false;
+    }
+
+    /** 与 JS 回放逐层 Program 一样：按路由 snapshot 在 noteOn 前写到合成器通道 */
+    private void applyRouteProgramIfNeeded(Route r, int ch) {
+        int sig = (r.program & 127)
+                | (r.isDrum ? 1 << 16 : 0)
+                | (r.bankIndex << 17)
+                | (r.bank << 25);
+        if (r.appliedProgramSig == sig) return;
+        r.appliedProgramSig = sig;
+        if (r.bankIndex != 0 || r.bank != 0) {
+            nativeSetChannelBank(ch, r.bankIndex);
+        }
+        if (r.bank != 0) {
+            nativeBankSelect(ch, r.bank);
+        }
+        nativeProgramChange(ch, clamp(r.program, 0, 127), r.isDrum ? 1 : 0);
+        if (r.volume >= 0f) {
+            nativeSetChannelVolume(ch, r.muted ? 0f : r.volume);
+        }
     }
 
     private static int transformVelocity(int raw, Route r) {
@@ -558,6 +585,15 @@ public class SynthBridgePlugin extends Plugin {
                     r.muted = o.optBoolean("muted", false);
                     r.enabled = o.optBoolean("enabled", true);
                     r.allowProgramChange = o.optBoolean("allowProgramChange", false);
+                    if (o.has("program")) {
+                        r.program = o.optInt("program", 0);
+                        r.isDrum = o.optBoolean("isDrum", false);
+                        r.bankIndex = o.optInt("bankIndex", 0);
+                        r.bank = o.optInt("bank", 0);
+                        Double vol = o.optDouble("volume", 1.0d);
+                        r.volume = vol == null ? 1.0f : vol.floatValue();
+                        r.appliedProgramSig = Integer.MIN_VALUE;
+                    }
                     routes.put(o.optString("deviceId", ""), r);
                     String mac = o.optString("mac", "").replace(":", "").replace("-", "").toUpperCase(java.util.Locale.US);
                     if (mac.length() == 12) routes.put("bt#" + mac, r);
