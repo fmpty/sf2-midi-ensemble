@@ -418,17 +418,25 @@ function applyRoute(route) {
     if (!isCapturing()) restoreRecordedLayerProgramsOnEngine();
 }
 
+/** HID 仅连接（statusCode 2）时 route.online 可能仍为 false，原生仍要收到 setRoutes */
+function midiRouteNativeEligible(r) {
+    if (r.kind !== 'midi' || !r.deviceId) return false;
+    if (r.online !== false) return true;
+    const mac = normalizeMac(r.deviceMac) || macFromDeviceId(r.deviceId);
+    if (!mac || !hub?.devices?.length) return false;
+    return hub.devices.some((d) => {
+        if (normalizeMac(deviceMac(d)) !== mac) return false;
+        return d.portOpen || (d.statusCode != null && d.statusCode >= 2) || d.btLinked;
+    });
+}
+
 /** 原生合成时把路由表下发给原生层，MIDI 插件据此直接发声（不绕 WebView） */
 let routePushTimer = null;
 function pushRoutesToNative() {
     if (!engine.native || !engine.setRoutes) return;
     clearTimeout(routePushTimer);
     routePushTimer = setTimeout(() => {
-        engine.setRoutes(
-            Object.values(state.routes).filter(
-                (r) => r.kind === 'midi' && r.deviceId && r.online !== false,
-            ),
-        );
+        engine.setRoutes(Object.values(state.routes).filter(midiRouteNativeEligible));
     }, 60);
 }
 

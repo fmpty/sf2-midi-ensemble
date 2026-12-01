@@ -324,8 +324,16 @@ public class MidiBridgePlugin extends Plugin {
             return false;
         }
         String mac = d != null ? macFromHidDevice(d) : "";
-        if (mac.isEmpty()) mac = primaryHidLinkedMac();
-        if (mac.isEmpty()) return false;
+        if (mac.isEmpty() && hidLinkedMacs.size() == 1) mac = primaryHidLinkedMac();
+        if (mac.isEmpty()) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastHidLogMs > 900L) {
+                lastHidLogMs = now;
+                layerLog("L3-hid", "no mac for multi-HID dev=" + (d != null ? d.getName() : "?")
+                        + " id=" + (d != null ? d.getId() : event.getDeviceId()));
+            }
+            return false;
+        }
         ensureHidMeta(mac, d != null ? d.getName() : "MIDI21");
         int note = keyEventToMidiNote(event);
         if (note < 0 || note > 127) {

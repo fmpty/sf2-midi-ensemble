@@ -52,7 +52,7 @@ function toDev(d) {
         connected: portOpen || linked,
         portOpen,
         statusCode,
-        online: portOpen,
+        online: portOpen || linked,
         btLinked: linked,
         state: portOpen ? 'connected' : (linked ? 'linked' : 'disconnected'),
         connection: portOpen ? 'open' : (linked ? 'linked' : ''),

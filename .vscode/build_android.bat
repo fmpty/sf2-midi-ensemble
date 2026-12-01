@@ -7,6 +7,11 @@ echo.
 echo 【F6 编译 Android】打包 + 装平板 + 跟日志（Ctrl+C 停）
 echo.
 
+if exist "%~dp0build_android.local.bat" (
+    echo 执行本机钩子 build_android.local.bat ...
+    call "%~dp0build_android.local.bat"
+)
+
 REM 避免 Gradle FileLockContentionHandler 端口占用（BindException）
 set "JAVA_HOME="
 for /d %%J in ("%~dp0..\.tools\jdk21\jdk-*") do set "JAVA_HOME=%%~fJ"

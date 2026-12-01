@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
+const { resolveAndroidSdkRoot } = require('./resolve-android-sdk');
 
 function findDebugApk(androidDir) {
     const dir = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug');
@@ -129,8 +130,9 @@ async function ensureJdk() {
  */
 function prepareAndroidProject() {
     const androidDir = path.join(ROOT, 'android');
-    const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT ||
-        path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk');
+    const sdk = resolveAndroidSdkRoot();
+    process.env.ANDROID_HOME = sdk;
+    process.env.ANDROID_SDK_ROOT = sdk;
     const localProps = path.join(androidDir, 'local.properties');
     const content = `sdk.dir=${sdk.replace(/\\/g, '\\\\')}\n`;
     if (!fs.existsSync(localProps) || fs.readFileSync(localProps, 'utf8') !== content) {
@@ -188,7 +190,8 @@ function prepareAndroidProject() {
         env: {
             ...process.env,
             JAVA_HOME: javaHome,
-            ANDROID_HOME: process.env.ANDROID_HOME || path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk'),
+            ANDROID_HOME: process.env.ANDROID_HOME,
+            ANDROID_SDK_ROOT: process.env.ANDROID_SDK_ROOT,
             JAVA_TOOL_OPTIONS: javaToolOptions,
             GRADLE_OPTS: (process.env.GRADLE_OPTS || '') + ' -Dorg.gradle.console=plain',
         },
@@ -241,11 +244,16 @@ function prepareAndroidProject() {
         const check16k = path.join(__dirname, 'check-apk-16k.ps1');
         if (fs.existsSync(check16k)) {
             console.log('\n校验 16KB 原生库对齐…');
-            const chk = spawnSync('powershell', ['-NoProfile', '-File', check16k, '-Apk', apk], {
-                cwd: ROOT,
-                encoding: 'utf8',
-                shell: true,
-            });
+            const chk = spawnSync(
+                'powershell',
+                ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', check16k, '-Apk', apk],
+                {
+                    cwd: ROOT,
+                    encoding: 'utf8',
+                    shell: true,
+                    env: { ...process.env, ANDROID_HOME: process.env.ANDROID_HOME, ANDROID_SDK_ROOT: process.env.ANDROID_SDK_ROOT },
+                }
+            );
             if (chk.stdout) process.stdout.write(chk.stdout);
             if (chk.stderr) process.stderr.write(chk.stderr);
             if (chk.status !== 0) {

@@ -16,7 +16,10 @@ tools/*.log
 .DS_Store
 
 # 本机开发配置（勿提交）
+.vscode/build_android.local.bat
 .vscode/remotedev-hosts.json
+scripts/local-dev/
+android/local.properties
 tools/.certs/
 .npm-staging/
 

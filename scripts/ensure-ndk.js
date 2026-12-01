@@ -8,13 +8,13 @@ const { spawnSync } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..');
 const PREFERRED = ['28.0.13004108', '27.2.12479018', '26.3.11579264', '25.2.9519653'];
+const { resolveAndroidSdkRoot } = require('./resolve-android-sdk');
 
 function sdkRoot() {
-    return (
-        process.env.ANDROID_HOME ||
-        process.env.ANDROID_SDK_ROOT ||
-        path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk')
-    );
+    const sdk = resolveAndroidSdkRoot({ log: false });
+    process.env.ANDROID_HOME = sdk;
+    process.env.ANDROID_SDK_ROOT = sdk;
+    return sdk;
 }
 
 function isValidNdkDir(dir) {

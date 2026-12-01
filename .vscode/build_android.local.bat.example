@@ -1,0 +1,11 @@
+@echo off
+REM 复制为同目录 build_android.local.bat（已 gitignore，勿提交）
+REM 仅在本机需要覆盖默认行为时取消注释并修改。
+
+REM 强制指定 SDK（未设时由 scripts/resolve-android-sdk.js 自动选带 NDK 的路径）
+REM set "ANDROID_HOME=F:\path\to\android-sdk"
+REM set "ANDROID_SDK_ROOT=%ANDROID_HOME%"
+
+REM 使用 Android Studio 自带 SDK 且已装 NDK 28 时可设为：
+REM set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"
+REM set "ANDROID_SDK_ROOT=%ANDROID_HOME%"
