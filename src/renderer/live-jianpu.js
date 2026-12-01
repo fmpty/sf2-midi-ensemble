@@ -1098,6 +1098,9 @@ export class LiveJianpuPanel {
         this._scoreCtx = null;
         this._trackPage = 0;
         this._timePage = 0;
+        this._trackPageCount = 1;
+        this._timePageCount = 1;
+        this._nMeas = 0;
         this._trackPageAnchors = [];
         this._trackAnchorPlanKey = '';
         this._lastAvailH = -1;
@@ -1110,7 +1113,9 @@ export class LiveJianpuPanel {
         if (this.lanesHost) this.lanesHost.innerHTML = '';
         if (this.innerEl) this.innerEl.style.width = '';
         this._playheadPx = -1;
+        this._lastPlayheadMs = 0;
         this.setPlayheadMs(0);
+        this._updatePagerUi();
         this.syncVisible();
     }
 
