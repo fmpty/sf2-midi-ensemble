@@ -14,7 +14,7 @@ import { getBuiltinSoundfont, openSoundfont, loadSoundfontPaths, storeGet, store
 import { initLayout, tierFromWidth, scheduleSyncJianpuPianoMetrics } from './layout.js';
 import { LiveJianpuPanel } from './live-jianpu.js';
 import { installNoteLeakGuard } from './note-leak-guard.js';
-import { logMidiDeviceScanDiagnostics } from './device-scan-log.js';
+import { logMidiDeviceScanDiagnostics, logNativeScanSummary } from './device-scan-log.js';
 import { midiTrace, setMidiDebugSink, MIDI_DEBUG } from './midi-debug.js';
 import {
     installPerformanceCapture,
@@ -442,17 +442,17 @@ function applyRoute(route) {
     if (isOverdubCapturing()) {
         const cap = overdubLiveCaptureChannel();
         if (cap == null) {
-            pushRoutesToNative();
+            pushRoutesToNative({ immediate: true });
             restoreRecordedLayerProgramsOnEngine();
             return;
         }
         engine.applyRoute({ ...route, channel: cap });
-        pushRoutesToNative();
+        pushRoutesToNative({ immediate: true });
         if (!shouldDeferTapeRestore()) restoreRecordedLayerProgramsOnEngine();
         return;
     }
     engine.applyRoute(route);
-    pushRoutesToNative();
+    pushRoutesToNative({ immediate: true });
     if (!isCapturing()) restoreRecordedLayerProgramsOnEngine();
 }
 
@@ -474,10 +474,10 @@ function midiRouteNativeEligible(r) {
 
 /** 原生合成时把路由表下发给原生层，MIDI 插件据此直接发声（不绕 WebView） */
 let routePushTimer = null;
-function pushRoutesToNative() {
+function pushRoutesToNative(options = {}) {
     if (!engine.native || !engine.setRoutes) return;
-    clearTimeout(routePushTimer);
-    routePushTimer = setTimeout(() => {
+    const flush = () => {
+        routePushTimer = null;
         const list = Object.values(state.routes).filter(midiRouteNativeEligible);
         if (engine.started) {
             for (const r of list) {
@@ -486,7 +486,13 @@ function pushRoutesToNative() {
             }
         }
         engine.setRoutes(list);
-    }, 60);
+    };
+    clearTimeout(routePushTimer);
+    if (options.immediate) {
+        flush();
+        return;
+    }
+    routePushTimer = setTimeout(flush, 60);
 }
 
 /** 播放结束或叠录中：不再用 UI 路由盖掉已录轨通道 */
@@ -647,6 +653,8 @@ function syncHubDevices(opts = {}) {
  * 各平台通用，仅删长期 offline 且 MAC 不在本次扫描集合里的重复项。
  */
 function pruneGhostMidiRoutes(scanMacs, onlineMacs) {
+    // 原生扫描常一次只上报一台同名手柄（如两台 MIDI21），按名称删卡会把第二台并掉
+    if (isNativeMidiAvailable()) return false;
     const inScan = new Set(scanMacs);
     for (const m of onlineMacs) inScan.add(m);
     const groups = new Map();
@@ -660,6 +668,12 @@ function pruneGhostMidiRoutes(scanMacs, onlineMacs) {
     let changed = false;
     for (const group of groups.values()) {
         if (group.length < 2) continue;
+        const distinctMacs = new Set();
+        for (const r of group) {
+            const m = normalizeMac(r.deviceMac) || normalizeMac(macFromDeviceId(r.deviceId));
+            if (m) distinctMacs.add(m);
+        }
+        if (distinctMacs.size > 1) continue;
         const macInScan = group.filter((r) => {
             const m = normalizeMac(r.deviceMac) || normalizeMac(macFromDeviceId(r.deviceId));
             return m && inScan.has(m);
@@ -688,8 +702,57 @@ function pruneGhostMidiRoutes(scanMacs, onlineMacs) {
     return changed;
 }
 
+/**
+ * 扫描里每台手柄各占一条路由（按 MAC）；避免列表瞬态只含一台时只剩一张卡。
+ */
+function ensureDistinctMidiRoutesFromDevices(devices) {
+    if (!isNativeMidiAvailable()) return false;
+    let changed = false;
+    for (const dev of devices || []) {
+        if (isBluetoothMidiEntry(dev) && !isMidiNamedDevice(dev)) continue;
+        if (isGenericMidiPlaceholderName(dev.name)) continue;
+        const id = String(dev.id);
+        const mac = normalizeMac(deviceMac(dev));
+        if (!mac) continue;
+        const key = routeKeyForDev(dev);
+        if (!state.routes[key]) {
+            const route = defaultRoute(key, dev.name, 'midi', pickUnusedChannel(key));
+            if (state.deviceProfiles[mac]) applyRouteProfile(route, state.deviceProfiles[mac]);
+            state.routes[key] = route;
+            if (!state.order.includes(key)) state.order.push(key);
+            changed = true;
+        }
+        const route = state.routes[key];
+        if (route && route.deviceId !== id) {
+            route.deviceId = id;
+            route.deviceMac = mac;
+            changed = true;
+        }
+    }
+    if (changed) dedupeMidiRouteChannels();
+    return changed;
+}
+
 /** 手动刷新：当前扫描里已经不在线的 MIDI 路由从界面去掉（配置仍按 MAC 留着） */
-function dropAbsentMidiRoutes(devices) {
+function dropAbsentMidiRoutes(devices, opts = {}) {
+    // 原生：仅 ACL 真断开时删对应 MAC 的路由，勿因扫描闪空整表移除
+    if (isNativeMidiAvailable()) {
+        const forced = opts.disconnectedMac ? normalizeMac(opts.disconnectedMac) : '';
+        if (!forced) return false;
+        let changed = false;
+        for (const r of Object.values(state.routes)) {
+            if (r.kind !== 'midi') continue;
+            const mac = normalizeMac(r.deviceMac) || normalizeMac(macFromDeviceId(r.deviceId));
+            if (mac !== forced) continue;
+            if (r.deviceMac) state.deviceProfiles[r.deviceMac] = snapshotRouteProfile(r);
+            delete state.routes[r.key];
+            state.order = state.order.filter((k) => k !== r.key);
+            if (state.selected === r.key) state.selected = null;
+            changed = true;
+            log(`蓝牙已断开，移除：${r.label || r.name}`, 'info');
+        }
+        return changed;
+    }
     const online = (Array.isArray(devices) ? devices : []).filter((dev) => isMidiDeviceOnline(dev));
     let changed = false;
     for (const r of Object.values(state.routes)) {
@@ -714,6 +777,8 @@ function dropAbsentMidiRoutes(devices) {
 let syncDevicesTimer = 0;
 /** @type {{ list: unknown[], opts: Record<string, unknown> } | null} */
 let syncDevicesPending = null;
+/** 本会话已提示过的手柄 MAC，避免列表抖动时重复「检测到」 */
+const seenMidiDetectMacs = new Set();
 
 /**
  * @param {unknown[]} list
@@ -729,9 +794,6 @@ function syncDevices(list, opts = {}) {
         let changed = false;
         let raw = Array.isArray(pendingList) ? pendingList : [];
         const rawNative = Array.isArray(pendingOpts.rawNative) ? pendingOpts.rawNative : raw;
-        if (isNativeMidiAvailable() && rawNative.length === 0 && raw.length > 0) {
-            raw = [];
-        }
         const probeEntriesEarly = pendingOpts.manualProbe && pendingOpts.probe?.entries
             ? pendingOpts.probe.entries
             : null;
@@ -788,13 +850,17 @@ function syncDevices(list, opts = {}) {
                 changed = true;
             }
 
-            if (!state.routes[key]) {
-                const route = defaultRoute(key, dev.name, 'midi', pickChannel(null));
+        if (!state.routes[key]) {
+                const route = defaultRoute(key, dev.name, 'midi', pickUnusedChannel(key));
                 if (mac && state.deviceProfiles[mac]) applyRouteProfile(route, state.deviceProfiles[mac]);
                 state.routes[key] = route;
                 if (!state.order.includes(key)) state.order.push(key);
-                changed = true;
-                log(`检测到 MIDI 设备：${dev.name}${dev.guessBluetooth ? '（蓝牙）' : ''}${mac ? ` · ${mac}` : ''}`, 'ok');
+            changed = true;
+                const detectKey = mac || id;
+                if (!seenMidiDetectMacs.has(detectKey)) {
+                    seenMidiDetectMacs.add(detectKey);
+                    log(`检测到 MIDI 设备：${dev.name}${dev.guessBluetooth ? '（蓝牙）' : ''}${mac ? ` · ${mac}` : ''}`, 'ok');
+                }
             }
 
             const route = state.routes[key];
@@ -813,7 +879,7 @@ function syncDevices(list, opts = {}) {
         const skipOfflineSweep =
             devices.length === 0 && isNativeMidiAvailable() && !scanSeen && !probeEntries?.length;
         const forcedOffMac = pendingOpts.disconnectedMac ? normalizeMac(pendingOpts.disconnectedMac) : '';
-        for (const r of Object.values(state.routes)) {
+    for (const r of Object.values(state.routes)) {
             if (r.kind !== 'midi') continue;
             const mac = normalizeMac(r.deviceMac) || normalizeMac(macFromDeviceId(r.deviceId));
             const id = r.deviceId ? String(r.deviceId) : '';
@@ -825,14 +891,19 @@ function syncDevices(list, opts = {}) {
             }
             if (probeEntries && mac) {
                 const pe = probeEntries.find((e) => normalizeMac(e.mac) === mac);
-                const on = !!(pe && (pe.statusCode === 3 || pe.portOpen === true));
+                const on = !!(pe && ((pe.statusCode != null && pe.statusCode >= 2) || pe.portOpen === true));
                 if (r.online !== on) changed = true;
                 r.online = on;
                 if (!on && r.deviceMac) state.deviceProfiles[r.deviceMac] = snapshotRouteProfile(r);
                 continue;
             }
             if (skipOfflineSweep) continue;
-            const on = routeOnlineFromScan(id, mac, onlineIds, onlineMacs);
+            let on = routeOnlineFromScan(id, mac, onlineIds, onlineMacs);
+            if (!on && hub?.isDeviceRecentlyActive?.(id, mac)) on = true;
+            // 扫描瞬态空列表时不要猛标离线（端口重开会 linked → connected 交替）
+            if (!on && devices.length === 0 && scanSeen && !forcedOffMac) {
+                on = r.online !== false;
+            }
             if (r.online !== on) changed = true;
             r.online = on;
             if (!on && r.deviceMac) state.deviceProfiles[r.deviceMac] = snapshotRouteProfile(r);
@@ -844,28 +915,42 @@ function syncDevices(list, opts = {}) {
             if (m) scanMacs.add(m);
         }
         if (pruneGhostMidiRoutes(scanMacs, onlineMacs)) changed = true;
-        if (pendingOpts.dropAbsent && dropAbsentMidiRoutes(devices)) changed = true;
+        if (pendingOpts.dropAbsent && dropAbsentMidiRoutes(devices, pendingOpts)) changed = true;
 
-        if (!state.routes[VIRTUAL_KEY]) {
+        if (ensureDistinctMidiRoutesFromDevices(devices)) changed = true;
+
+    if (!state.routes[VIRTUAL_KEY]) {
             state.routes[VIRTUAL_KEY] = defaultRoute(VIRTUAL_KEY, '电脑键盘', 'virtual', pickChannel(null));
-            state.order.push(VIRTUAL_KEY);
-            changed = true;
+        state.order.push(VIRTUAL_KEY);
+        changed = true;
         } else if (state.routes[VIRTUAL_KEY].name === '电脑键盘（虚拟手柄）') {
             state.routes[VIRTUAL_KEY].name = '电脑键盘';
-            changed = true;
-        }
-        state.routes[VIRTUAL_KEY].online = true;
+        changed = true;
+    }
+    state.routes[VIRTUAL_KEY].online = true;
 
         if (dedupeMidiRouteChannels()) changed = true;
+
+        if (isNativeMidiAvailable() && hub?._openPortsInBackground) {
+            const needsOpen = devices.some(
+                (d) => isBluetoothMidiEntry(d) && isMidiDeviceOnline(d) && !d.portOpen,
+            );
+            if (needsOpen) hub._openPortsInBackground();
+        }
 
         if (changed) {
             persistDeviceProfilesFromRoutes();
             saveConfig();
-            if (engine.started) applyAllRoutes();
-            else pushRoutesToNative();
+            if (engine.started) {
+                applyAllRoutes();
+                pushRoutesToNative({ immediate: true });
+            } else pushRoutesToNative({ immediate: true });
+        } else if (isNativeMidiAvailable() && engine.started) {
+            pushRoutesToNative();
         }
 
         if (isNativeMidiAvailable()) {
+            logNativeScanSummary(devices, pendingOpts, state.routes, log);
             logMidiDeviceScanDiagnostics({
                 rawNative,
                 listInput: raw,
@@ -880,8 +965,8 @@ function syncDevices(list, opts = {}) {
             });
         }
 
-        renderDevices();
-        renderPiano();
+    renderDevices();
+    renderPiano();
     };
 
     if (opts.immediate) {
@@ -939,7 +1024,7 @@ function renderDevices() {
             <div class="card-head">
                 <div class="card-title">
                     <span class="dot ${showOff ? 'dot-off' : 'dot-on'}"></span>
-                    <input class="label-input" value="${escapeHtml(r.label || r.name)}" title="自定义名称" />
+                    <input class="label-input" value="${escapeHtml(r.label || r.name || 'MIDI')}" title="自定义名称" />
                     ${r.kind === 'virtual' ? '<span class="tag">虚拟</span>' : ''}
                     ${r.guessBluetooth || r.deviceMac ? '<span class="tag tag-ble">蓝牙</span>' : ''}
                     ${linking ? '<span class="tag">连接中</span>' : ''}
@@ -1119,7 +1204,9 @@ function wireCard(card, route) {
             } else route[field] = input.value;
             if (field === 'isDrum') renderDevices();
             applyAllRoutes();
-            if (field === 'instrument' || field === 'drumProgram' || field === 'isDrum') applyRoute(route);
+            if (field === 'instrument' || field === 'drumProgram' || field === 'isDrum' || field === 'channel') {
+                applyRoute(route);
+            }
             saveConfig();
             refreshCardValues(card, route);
         });
@@ -1127,7 +1214,7 @@ function wireCard(card, route) {
             if (field === 'instrument') applyInstrumentValue(route, input.value);
             else if (field === 'drumProgram') applyDrumValue(route, input.value);
             else if (field === 'isDrum') route.isDrum = input.checked;
-            if (field === 'instrument' || field === 'drumProgram' || field === 'isDrum') {
+            if (field === 'instrument' || field === 'drumProgram' || field === 'isDrum' || field === 'channel') {
                 applyRoute(route);
                 saveConfig();
                 refreshCardValues(card, route);
@@ -1432,21 +1519,21 @@ let pianoLayoutCache = '';
 
 /** 与横屏完全相同的琴键 DOM（白/黑键 + 底部音名角标） */
 function appendPianoKeys(container, start, end) {
-    const whites = [];
-    for (let n = start; n <= end; n++) if (!BLACK_KEYS.includes(n % 12)) whites.push(n);
-    const w = 100 / whites.length;
-    let whiteIndex = 0;
-    for (let n = start; n <= end; n++) {
-        const isBlack = BLACK_KEYS.includes(n % 12);
-        const key = document.createElement('div');
-        key.className = `pkey ${isBlack ? 'black' : 'white'}`;
-        key.dataset.note = n;
+        const whites = [];
+        for (let n = start; n <= end; n++) if (!BLACK_KEYS.includes(n % 12)) whites.push(n);
+        const w = 100 / whites.length;
+        let whiteIndex = 0;
+        for (let n = start; n <= end; n++) {
+            const isBlack = BLACK_KEYS.includes(n % 12);
+            const key = document.createElement('div');
+            key.className = `pkey ${isBlack ? 'black' : 'white'}`;
+            key.dataset.note = n;
         key.title = noteName(n);
-        if (isBlack) {
-            key.style.left = `calc(${whiteIndex * w}% - var(--bw) / 2)`;
-        } else {
-            whiteIndex++;
-        }
+            if (isBlack) {
+                key.style.left = `calc(${whiteIndex * w}% - var(--bw) / 2)`;
+            } else {
+                whiteIndex++;
+            }
         key.innerHTML = `<span class="pk-label">${noteNameOnKey(n)}</span>`;
         container.appendChild(key);
     }
@@ -1719,7 +1806,7 @@ async function ensureEngine(retry = false) {
             log(`原生合成不可用（${e.message}），回退 WebAudio + spessasynth`, 'warn');
             try {
                 swapEngine(await createWebSynthEngine());
-                return ensureEngine(true);
+            return ensureEngine(true);
             } catch (e2) {
                 log(`Web 合成回退失败：${e2.message}`, 'error');
             }
@@ -1786,13 +1873,13 @@ async function connectMidi(opts = {}) {
         await hub.connect(opts);
         state.midiReady = true;
         if (dom.midiStatus) {
-            dom.midiStatus.textContent = `MIDI 就绪${hub.sysex ? '（含 SysEx）' : ''}`;
-            dom.midiStatus.className = 'ok';
+        dom.midiStatus.textContent = `MIDI 就绪${hub.sysex ? '（含 SysEx）' : ''}`;
+        dom.midiStatus.className = 'ok';
         }
     } catch (e) {
         if (dom.midiStatus) {
-            dom.midiStatus.textContent = `MIDI 不可用：${e.message}`;
-            dom.midiStatus.className = 'warn';
+        dom.midiStatus.textContent = `MIDI 不可用：${e.message}`;
+        dom.midiStatus.className = 'warn';
         }
         log(`MIDI 初始化失败：${e.message}`, 'warn');
     }
@@ -1938,7 +2025,7 @@ function onAppBackgrounded() {
         abortPerformancePlayback();
         updateRecUi();
     }
-    releaseAllPiano();
+        releaseAllPiano();
 }
 
 /** 用户中止 MIDI 回放：逐音抬起 + 全通道静音，清掉练习轨静音时漏发的 Off */
@@ -2507,10 +2594,7 @@ async function main() {
         ...extra,
         immediate: true,
         rawNative: extra.rawNative ?? list,
-        dropAbsent:
-            !!(extra.dropAbsent
-                || extra.disconnectedMac
-                || (isNativeMidiAvailable() && hub._nativeScanSeen)),
+        dropAbsent: !!(extra.dropAbsent || extra.disconnectedMac),
     });
     hub.onRawMidi = (deviceId, deviceMacHint) => {
         claimOrUpdateRouteFromMidiDevice(deviceId, deviceMacHint);
@@ -2518,7 +2602,11 @@ async function main() {
     hub.onActivity = (deviceId, info) => {
         const route = resolveRouteForDeviceId(deviceId)
             || claimOrUpdateRouteFromMidiDevice(deviceId);
-        if (!route || !routeAcceptsMidiInput(route)) return;
+        if (!route) return;
+        if (route.kind === 'midi' && route.online === false) {
+            route.online = true;
+            pushRoutesToNative();
+        }
         flashActivity(route.key, info.note, info.velocity);
     };
     hub.onError = (e) => log(`MIDI 错误：${e.message}`, 'error');
@@ -2605,7 +2693,7 @@ async function main() {
     if (!state.master.tuned) {
         const tier = tierFromWidth(window.innerWidth);
         if (tier === 'phone' || isMobile()) {
-            if (state.master.voiceCap > 96) state.master.voiceCap = 64;
+        if (state.master.voiceCap > 96) state.master.voiceCap = 64;
         } else if (tier === 'tablet' && state.master.voiceCap > 128) {
             state.master.voiceCap = 96;
         }

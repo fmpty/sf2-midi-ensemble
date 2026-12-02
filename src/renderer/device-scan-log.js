@@ -20,6 +20,32 @@ function safeJson(obj) {
     }
 }
 
+let lastNativeSummaryAt = 0;
+
+/**
+ * 应用内简要快照（约 5s 一次），便于对照 logcat 而无需开 midi-layer-debug。
+ * @param {(msg: string, kind?: string) => void} logFn
+ */
+export function logNativeScanSummary(deduped, extra, routes, logFn) {
+    if (!logFn || typeof logFn !== 'function') return;
+    const now = Date.now();
+    if (now - lastNativeSummaryAt < 5000) return;
+    lastNativeSummaryAt = now;
+    const nd = extra?.nativeDebug;
+    const list = (Array.isArray(deduped) ? deduped : []).map((d) => {
+        const sc = d.statusCode != null ? d.statusCode : '?';
+        return `${d.name || d.id}|sc=${sc}|po=${d.portOpen ? 1 : 0}`;
+    });
+    const opened = Array.isArray(nd?.openedKeys) ? nd.openedKeys.join(',') : (nd?.openedKeys ?? '');
+    const gatt = Array.isArray(nd?.gattLiveKeys) ? nd.gattLiveKeys.join(',') : '';
+    const eligible = Object.values(routes || {}).filter((r) => r.kind === 'midi' && r.online !== false).length;
+    const linkedOnly = list.some((s) => /sc=2\|po=0/.test(s) || (s.includes('sc=2') && s.includes('po=0')));
+    logFn(
+        `MIDI快照 列表=[${list.join('; ') || '空'}] opened=[${opened || '-'}] gatt=[${gatt || '-'}] 在线路由=${eligible}`,
+        linkedOnly ? 'warn' : 'info',
+    );
+}
+
 /**
  * @param {(msg: string, kind?: string) => void} logFn
  */

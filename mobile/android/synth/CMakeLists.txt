@@ -9,8 +9,10 @@ if(ANDROID)
     string(APPEND CMAKE_EXE_LINKER_FLAGS " ${_16k_link} -Wl,-z,common-page-size=16384")
 endif()
 
-# 原生低延迟合成：AAudio 输出 + TinySoundFont 合成 SF2
-add_library(nativesynth SHARED native_synth.cpp)
+# 原生低延迟合成：AAudio 输出 + TinySoundFont 合成 SF2/SF3（SF3 需 stb_vorbis）
+enable_language(C)
+add_library(nativesynth SHARED native_synth.cpp vendor/stb_vorbis.c)
+set_source_files_properties(vendor/stb_vorbis.c PROPERTIES LANGUAGE C)
 
 target_include_directories(nativesynth PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 

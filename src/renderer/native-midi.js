@@ -103,7 +103,7 @@ export class NativeMidiHub {
                 .openAll()
                 .catch((e) => this.onError(e))
                 .then(() => this.refresh().catch(() => {}));
-        }, 2000);
+        }, 900);
     }
 
     /** 供 UI 判断「列表暂时为空但仍在演奏」 */
@@ -183,7 +183,8 @@ export class NativeMidiHub {
         if (extra.disconnectedMac) this._clearActivityForMac(extra.disconnectedMac);
         this.devices = list;
         if (list.length > 0) this._nativeScanSeen = true;
-        if (list.length === 0) {
+        // 空列表多为端口重开中的瞬态，勿 dropAbsent（否则会删路由再「检测到」循环闪烁）
+        if (extra.disconnectedMac) {
             extra = { ...extra, dropAbsent: true };
         }
         midiLayerLog('L4-cap', 'publish', {
@@ -423,22 +424,22 @@ export class NativeMidiHub {
         const macHint = ev.mac ? String(ev.mac) : '';
         this.onRawMidi(id, macHint);
         const route = this.resolveRoute(id);
-        if (!routeAcceptsMidiInput(route)) return;
         const status = data[0] | 0;
         const isNoteOn = ((status & 0xf0) === 0x90 && data.length >= 3 && (data[2] | 0) > 0);
-        if (isNoteOn) ensureLiveProgramForRoute(route);
-        // played=true：原生已发声；离线路由已从 setRoutes 剔除，此处不应再亮 UI
-        if (ev.played) {
-            trackFromRouteMidi(route, data, { applyTranspose: true });
-            captureNativePlayed(route, data);
-            const info = peekNote(data);
-            if (info) this.onActivity(id, info);
+        const noteInfo = peekNote(data);
+        if (ev.played && noteInfo) {
+            if (route && isNoteOn) ensureLiveProgramForRoute(route);
+            if (route) {
+                trackFromRouteMidi(route, data, { applyTranspose: true });
+                captureNativePlayed(route, data);
+            }
+            this.onActivity(id, noteInfo);
             return;
         }
+        if (!routeAcceptsMidiInput(route)) return;
+        if (isNoteOn) ensureLiveProgramForRoute(route);
         const info = routeMidiMessage(this.engine, route, data);
-        if (info) {
-            this.onActivity(id, info);
-        }
+        if (info) this.onActivity(id, info);
     }
 }
 

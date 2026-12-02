@@ -220,12 +220,11 @@ public class SynthBridgePlugin extends Plugin {
         int sig = (r.program & 127)
                 | (r.isDrum ? 1 << 16 : 0)
                 | (r.bankIndex << 17)
-                | (r.bank << 25);
+                | (r.bank << 25)
+                | ((clampChannel(r.channel) & 15) << 10);
         if (r.appliedProgramSig == sig) return;
         r.appliedProgramSig = sig;
-        if (r.bankIndex != 0 || r.bank != 0) {
-            nativeSetChannelBank(ch, r.bankIndex);
-        }
+        nativeSetChannelBank(ch, r.bankIndex);
         if (r.bank != 0) {
             nativeBankSelect(ch, r.bank);
         }

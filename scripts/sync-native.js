@@ -52,6 +52,7 @@ function syncAndroid() {
     copyFile(path.join(MOBILE, 'android', 'synth', 'CMakeLists.txt'), path.join(cppDir, 'CMakeLists.txt'));
     copyFile(path.join(MOBILE, 'android', 'synth', 'native_synth.cpp'), path.join(cppDir, 'native_synth.cpp'));
     copyFile(path.join(MOBILE, 'android', 'synth', 'vendor', 'tsf.h'), path.join(cppDir, 'vendor', 'tsf.h'));
+    copyFile(path.join(MOBILE, 'android', 'synth', 'vendor', 'stb_vorbis.c'), path.join(cppDir, 'vendor', 'stb_vorbis.c'));
     copyFile(path.join(MOBILE, 'android', 'SynthBridgePlugin.java'),
         path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'com', 'sf2ensemble', 'synth', 'SynthBridgePlugin.java'));
     patchAndroidBuild();

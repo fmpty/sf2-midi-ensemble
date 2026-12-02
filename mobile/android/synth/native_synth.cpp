@@ -6,6 +6,7 @@
  * - TinySoundFont 不是线程安全的：所有音符/控制事件先写入无锁环形队列，
  *   由音频回调线程统一取出并交给 TSF，tsf 实例只在回调线程被访问。
  * - 通道 9 或显式指定时按鼓组（bank 128）取音色。
+ * - SF3 采样为 OGG Vorbis，需 stb_vorbis（MuseScore_General 等）。
  */
 #include <jni.h>
 
@@ -21,6 +22,9 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
+
+#define STB_VORBIS_HEADER_ONLY
+#include "vendor/stb_vorbis.c"
 
 #define TSF_IMPLEMENTATION
 #include "vendor/tsf.h"
