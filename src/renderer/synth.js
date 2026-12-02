@@ -4,8 +4,12 @@
  */
 import { WorkletSynthesizer } from 'spessasynth_lib';
 import { getProcessorCode } from './platform.js';
+import { REF_A4_HZ } from './ref-pitch.js';
 
 export const DEFAULT_CHANNELS = 16;
+
+/** 与原生层一致：输出 A4=432 Hz，界面/MIDI 音名不变 */
+const GLOBAL_FINE_TUNE_CENTS = Math.round(1200 * Math.log2(REF_A4_HZ / 440));
 
 /** 默认被屏蔽的控制器：音色库选择、声像、效果发送由本应用统一管理 */
 const BLOCKED_CC = new Set([0, 32, 10, 91, 93]);
@@ -107,6 +111,10 @@ export class SynthEngine {
         await this.synth.isReady;
         await ctx.resume();
         this.synth.setLogLevel(false, true, false);
+        for (let i = 0; i < this.createdChannels; i++) {
+            const ch = this.synth.midiChannels[i];
+            if (ch) ch.setSystemParameter('fineTune', GLOBAL_FINE_TUNE_CENTS);
+        }
         this.rebuildPresetList();
         this.emit('started');
     }
@@ -174,6 +182,8 @@ export class SynthEngine {
     ensureChannels(count) {
         while (this.createdChannels < count) {
             this.synth.addNewChannel();
+            const ch = this.synth.midiChannels[this.createdChannels];
+            if (ch) ch.setSystemParameter('fineTune', GLOBAL_FINE_TUNE_CENTS);
             this.createdChannels++;
         }
     }
@@ -188,7 +198,7 @@ export class SynthEngine {
         ch.setSystemParameter('pan', route.pan);
         ch.setSystemParameter('isMuted', !!route.muted);
         ch.setSystemParameter('keyShift', route.isDrum ? 0 : route.transpose || 0);
-        ch.setSystemParameter('fineTune', route.fineTune || 0);
+        ch.setSystemParameter('fineTune', (route.fineTune || 0) + GLOBAL_FINE_TUNE_CENTS);
         ch.setDrums(!!route.isDrum);
         if (route.isDrum) {
             this.synth.programChange(route.channel, route.drumProgram || 0);

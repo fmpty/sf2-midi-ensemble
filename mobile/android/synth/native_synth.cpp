@@ -37,6 +37,18 @@ namespace {
 
 constexpr int QUEUE_SIZE = 4096; // 必须是 2 的幂
 constexpr int MAX_QUEUE_MASK = QUEUE_SIZE - 1;
+/** 输出参考音 A4：432 Hz（MIDI 音名/界面仍按标准音高，仅播放整体微降） */
+constexpr float kGlobalRefTuningSemis = -0.3176681f; /* 12*log2(432/440) */
+
+void applyGlobalRefPitch(tsf *f) {
+    if (!f) return;
+    for (int ch = 0; ch < 16; ch++) tsf_channel_set_tuning(f, ch, kGlobalRefTuningSemis);
+}
+
+void ensureChannelRefPitch(tsf *f, int ch) {
+    if (!f) return;
+    tsf_channel_set_tuning(f, ch & 15, kGlobalRefTuningSemis);
+}
 
 enum EventType {
     EV_NOTE_ON = 1,
@@ -189,12 +201,15 @@ void applyEvent(tsf *f, const MidiEvent &e) {
             break;
         case EV_PROGRAM:
             tsf_channel_set_presetnumber(f, e.ch, e.a, e.b);
+            ensureChannelRefPitch(f, e.ch);
             break;
         case EV_PRESET_INDEX:
             tsf_channel_set_presetindex(f, e.ch, e.a);
+            ensureChannelRefPitch(f, e.ch);
             break;
         case EV_BANK:
             tsf_channel_set_bank(f, e.ch, e.a);
+            ensureChannelRefPitch(f, e.ch);
             break;
         case EV_PITCH:
             tsf_channel_set_pitchwheel(f, e.ch, e.a);
@@ -535,6 +550,7 @@ Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeAddBank(JNIEnv *env, jclass, 
     tsf_set_output(loaded, TSF_STEREO_INTERLEAVED, rate > 0 ? rate : 48000, 0);
     tsf_set_max_voices(loaded, 96);
     for (int ch = 0; ch < 16; ch++) tsf_channel_set_presetnumber(loaded, ch, 0, ch == 9 ? 1 : 0);
+    applyGlobalRefPitch(loaded);
     LoadedBank slot;
     slot.font = loaded;
     g_banks.push_back(slot);
@@ -594,6 +610,11 @@ Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeSetChannelBank(JNIEnv *, jcla
 }
 
 JNIEXPORT jboolean JNICALL Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeStart(JNIEnv *, jclass) {
+    for (auto &b : g_banks) applyGlobalRefPitch(b.font);
+    static std::atomic<int> refPitchLogged{0};
+    if (!refPitchLogged.exchange(1, std::memory_order_relaxed)) {
+        LOGI("参考音 A4=432 Hz（相对 440 全局 tuning %.4f 半音；界面音名不变）", kGlobalRefTuningSemis);
+    }
     std::lock_guard<std::mutex> lock(g_streamMu);
     g_wantRunning.store(1, std::memory_order_release);
     if (g_stream) {
