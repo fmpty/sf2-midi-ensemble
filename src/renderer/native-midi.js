@@ -57,6 +57,7 @@ function toDev(d) {
         state: portOpen ? 'connected' : (linked ? 'linked' : 'disconnected'),
         connection: portOpen ? 'open' : (linked ? 'linked' : ''),
         guessBluetooth: /bluetooth|ble/i.test(d.type || '') || !!d.bluetooth,
+        hid: d.hid === true,
         /** 原生插件返回的完整字段，便于 logcat / 日志里对照 */
         nativeRaw: typeof d === 'object' && d ? { ...d } : d,
     };

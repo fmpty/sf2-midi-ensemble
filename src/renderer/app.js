@@ -1065,6 +1065,7 @@ function renderDevices(options = {}) {
                     <input class="label-input" value="${escapeHtml(r.label || r.name || 'MIDI')}" title="自定义名称" />
                     ${r.kind === 'virtual' ? '<span class="tag">虚拟</span>' : ''}
                     ${r.guessBluetooth || r.deviceMac ? '<span class="tag tag-ble">蓝牙</span>' : ''}
+                    ${hitDev?.hid ? '<span class="tag" title="蓝牙 HID 键盘式 MIDI（如 MIDI21）">HID</span>' : ''}
                     ${linking ? '<span class="tag">连接中</span>' : ''}
                     ${showOff && !linking ? '<span class="tag tag-off">已断开</span>' : ''}
                 </div>

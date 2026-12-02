@@ -149,6 +149,8 @@ public class MidiBridgePlugin extends Plugin {
     private long lastHidEmitMs;
     private long lastEmitDevicesMs;
     private int lastEmitDevicesCount = -1;
+    /** 防止 deviceArray ↔ scanHid ↔ emitDevices 互相递归导致 StackOverflow */
+    private int deviceArrayDepth;
 
     @Override
     public void load() {
@@ -168,8 +170,8 @@ public class MidiBridgePlugin extends Plugin {
         mainHandler.postDelayed(this::scanHidMidiControllers, 500);
     }
 
-    /** Activity 在 onResume 调用：已连接的 HID MIDI 手柄出现在列表且视为 portOpen */
-    public void scanHidMidiControllers() {
+    /** 只刷新 HID 连接 MAC 集合，不触发 devicesChanged */
+    private boolean refreshHidLinkedMacsFromInput() {
         Set<String> seen = new HashSet<>();
         int[] ids = InputDevice.getDeviceIds();
         for (int id : ids) {
@@ -180,12 +182,24 @@ public class MidiBridgePlugin extends Plugin {
             seen.add(mac.toUpperCase(Locale.US));
             ensureHidMeta(mac, d.getName());
         }
+        Set<String> before = new HashSet<>(hidLinkedMacs);
         hidLinkedMacs.retainAll(seen);
         hidLinkedMacs.addAll(seen);
-        if (!seen.isEmpty()) {
-            layerLog("L3-hid", "scan linked=" + seen);
-            emitDevices();
+        return !before.equals(hidLinkedMacs);
+    }
+
+    /** Activity 在 onResume 调用：已连接的 HID MIDI 手柄出现在列表且视为 portOpen */
+    public void scanHidMidiControllers() {
+        boolean changed = refreshHidLinkedMacsFromInput();
+        if (deviceArrayDepth > 0) {
+            if (changed && !hidLinkedMacs.isEmpty()) {
+                layerLog("L3-hid", "scan linked=" + hidLinkedMacs + " (in deviceArray, skip emit)");
+            }
+            return;
         }
+        if (!changed && hidLinkedMacs.isEmpty()) return;
+        layerLog("L3-hid", "scan linked=" + hidLinkedMacs);
+        emitDevices();
     }
 
     private static boolean isLikelyMidiHid(InputDevice d) {
@@ -254,7 +268,13 @@ public class MidiBridgePlugin extends Plugin {
             if (bonded == null) return "";
             for (BluetoothDevice dev : bonded) {
                 String n = safeDeviceName(dev);
-                if (n != null && n.equalsIgnoreCase(stem)) return macFromAddr(dev.getAddress());
+                if (n == null) continue;
+                String nl = n.toLowerCase(Locale.US);
+                String sl = stem.toLowerCase(Locale.US);
+                if (n.equalsIgnoreCase(stem) || nl.startsWith(sl) || sl.startsWith(nl)
+                        || nl.replaceAll("\\s+(keyboard|consumer control).*$", "").equals(sl)) {
+                    return macFromAddr(dev.getAddress());
+                }
             }
         } catch (SecurityException ignored) {
         }
@@ -265,17 +285,19 @@ public class MidiBridgePlugin extends Plugin {
         String bt = btKeyFromMacNorm(macNorm);
         if (bt == null) return;
         hidLinkedMacs.add(macNorm.toUpperCase(Locale.US));
-        if (!meta.containsKey(bt)) {
-            JSObject obj = new JSObject();
+        JSObject obj = meta.get(bt);
+        if (obj == null) {
+            obj = new JSObject();
             obj.put("id", bt);
-            obj.put("name", deviceName != null ? deviceName : "MIDI HID");
             obj.put("manufacturer", "");
             obj.put("type", "bluetooth");
-            obj.put("hid", true);
-            putMac(obj, macNorm);
-            obj.put("connected", true);
             meta.put(bt, obj);
         }
+        obj.put("hid", true);
+        putMac(obj, macNorm);
+        if (deviceName != null && !deviceName.isEmpty()) obj.put("name", deviceName);
+        else if (!obj.has("name")) obj.put("name", "MIDI HID");
+        obj.put("connected", true);
     }
 
     private static InputDevice inputDeviceForKeyEvent(KeyEvent event) {
@@ -625,6 +647,13 @@ public class MidiBridgePlugin extends Plugin {
     /** 蓝牙配对列表里只尝试名称含 midi 的设备（大小写不限） */
     private static boolean looksLikeMidiController(String name) {
         return name != null && !name.isEmpty() && name.toLowerCase(Locale.US).contains("midi");
+    }
+
+    /** 联想 MIDI21 等：配对名带 MIDI，实际走 BT HID Keyboard，不开 BLE MIDI 口 */
+    private static boolean preferHidMidiPath(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(Locale.US);
+        return n.contains("midi") && (n.contains("keyboard") || n.matches(".*midi\\s*\\d+.*"));
     }
 
     /** 系统虚拟/管理用 MIDI 口（英文占位名），非真实手柄 */
@@ -1354,6 +1383,9 @@ public class MidiBridgePlugin extends Plugin {
     }
 
     private JSArray deviceArray() {
+        deviceArrayDepth++;
+        try {
+            refreshHidLinkedMacsFromInput();
         closeDroppedBluetoothPorts();
         syncDeviceListState();
         LinkedHashMap<String, JSObject> byMac = new LinkedHashMap<>();
@@ -1411,6 +1443,9 @@ public class MidiBridgePlugin extends Plugin {
                     + " opening=" + opening + " meta=" + meta.size() + " rows=" + sb);
         }
         return arr;
+        } finally {
+            deviceArrayDepth--;
+        }
     }
 
     /** 仅上报已打开 MIDI 端口的设备；connected 与 opened 一致 */
@@ -1421,11 +1456,12 @@ public class MidiBridgePlugin extends Plugin {
         boolean hidLinked = o.optBoolean("hid", false) && hidLinkedMacs.contains(
                 o.optString("mac", "").toUpperCase(Locale.US));
         boolean live = midiPort;
-        int code = live ? 3 : (hidLinked ? 2 : 0);
-        o.put("connected", live || hidLinked);
-        o.put("portOpen", live);
+        boolean ready = live || hidLinked;
+        int code = ready ? 3 : 0;
+        o.put("connected", ready);
+        o.put("portOpen", ready);
         o.put("statusCode", code);
-        o.put("online", live);
+        o.put("online", ready);
         if ("bluetooth".equals(o.optString("type", "")) && !live && !o.optBoolean("hid", false)) return false;
         arr.put(o);
         return true;
@@ -1461,6 +1497,10 @@ public class MidiBridgePlugin extends Plugin {
             String mac = macFromAddr(dev.getAddress());
             if (mac.isEmpty() || !seen.add(mac.toUpperCase(Locale.US))) continue;
             if (hasOpenPortForMac(mac)) continue;
+            if (preferHidMidiPath(name) || hidLinkedMacs.contains(mac.toUpperCase(Locale.US))) {
+                ensureHidMeta(mac, name);
+                continue;
+            }
             int code = linkStatusCode(bm, mac, dev);
             if (code < 2) {
                 layerLog("L3-list", "bonded preview offline name=" + name + " mac=" + mac);
@@ -1503,6 +1543,13 @@ public class MidiBridgePlugin extends Plugin {
     private void scheduleOpenLinkedBonded(BluetoothDevice dev, String macNorm) {
         if (dev == null || macNorm == null || macNorm.isEmpty()) return;
         if (hasOpenPortForMac(macNorm)) return;
+        String name = safeDeviceName(dev);
+        if (preferHidMidiPath(name) || hidLinkedMacs.contains(macNorm.toUpperCase(Locale.US))) {
+            ensureHidMeta(macNorm, name != null ? name : "MIDI");
+            scanHidMidiControllers();
+            mainHandler.post(this::emitDevices);
+            return;
+        }
         long now = SystemClock.elapsedRealtime();
         Long last = linkedOpenAttemptAt.get(macNorm);
         if (last != null && now - last < LINKED_OPEN_THROTTLE_MS) return;
