@@ -69,6 +69,7 @@ import {
     willPlayAccompanimentAsSmfTape,
 } from './performance-midi.js';
 import { restoreLayerTapeOnEngine } from './layer-engine-sync.js';
+import { REF_PITCH_LOG } from './ref-pitch.js';
 import { ensureLiveRouteProgram, invalidateLiveRouteProgram } from './recording-layers.js';
 import {
     dedupeDevices,
@@ -1902,6 +1903,7 @@ async function ensureEngine(retry = false) {
         log(engine.native
             ? `原生合成已启动（AAudio ${engine.sampleRate} Hz，周期约 ${engine.latencyMs} ms，输出队列约 ${engine.outputBufferMs} ms）`
             : `音频引擎已启动（${engine.sampleRate} Hz，缓冲 ${Math.round((info.base || 0) * 1000)} ms / 输出 ${Math.round((info.output || 0) * 1000)} ms${engine.lowLatency ? '，低延迟模式' : ''}）`, 'ok');
+        log(REF_PITCH_LOG, 'info');
         if (engine.native && isMobile() && nativePianoBridge()) {
             log('屏幕钢琴：直连原生发声', 'ok');
         }
