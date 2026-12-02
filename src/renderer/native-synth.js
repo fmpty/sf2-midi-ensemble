@@ -109,9 +109,6 @@ export class NativeSynthEngine {
 
         this.emit('started');
         this.pollTimer = setInterval(() => this.refreshStatus(), 500);
-        setTimeout(() => {
-            this.refreshPresets().catch(() => {});
-        }, 0);
     }
 
     async refreshPresets() {
@@ -151,7 +148,7 @@ export class NativeSynthEngine {
         }));
     }
 
-    async applyActiveBanks() {
+    async applyActiveBanks(options = {}) {
         const p = nativeSynthPlugin();
         if (!p) return;
         const active = this.banks.filter((b) => !b.ignored);
@@ -162,12 +159,16 @@ export class NativeSynthEngine {
         if (order.length && p.setBankOrder) {
             await p.setBankOrder({ order: JSON.stringify(order) });
         }
-        if (p.setBankIgnored) {
+        if (p.syncBankIgnoredStates) {
+            await p.syncBankIgnoredStates({
+                ignored: JSON.stringify(this.bankMeta.map((m) => !!m.ignored)),
+            });
+        } else if (p.setBankIgnored) {
             for (let i = 0; i < this.bankMeta.length; i++) {
                 await p.setBankIgnored({ index: i, ignored: !!this.bankMeta[i].ignored });
             }
         }
-        await this.refreshPresets();
+        if (options.refreshPresets !== false) await this.refreshPresets();
     }
 
     async setBankIgnored(id, ignored) {
@@ -179,7 +180,7 @@ export class NativeSynthEngine {
     }
 
     /** 原生层按文件路径追加音源（可多个并存，与 PC 一致） */
-    async addBank(arrayBuffer, name) {
+    async addBank(arrayBuffer, name, options = {}) {
         if (typeof arrayBuffer !== 'string') {
             throw new Error('原生合成模式不支持从内存载入音源');
         }
@@ -189,7 +190,7 @@ export class NativeSynthEngine {
         this.bankMeta.push({ name, path: arrayBuffer, builtin: false, ignored: false });
         this.syncBankIds();
         this.emit('banks', this.banks);
-        await this.applyActiveBanks();
+        if (options.refreshPresets !== false) await this.applyActiveBanks();
         const idx = typeof res.bankIndex === 'number' ? res.bankIndex : this.bankMeta.length - 1;
         return `native${idx}`;
     }
@@ -249,7 +250,7 @@ export class NativeSynthEngine {
     }
 
     /** 把一条设备路由的参数写入原生通道 */
-    applyRoute(route) {
+    async applyRoute(route) {
         const p = nativeSynthPlugin();
         if (!p) return;
         const ch = clampCh(route.channel);
@@ -260,7 +261,7 @@ export class NativeSynthEngine {
             const hit = String(route.soundBankId).match(/^native(\d+)$/);
             if (hit) bankIndex = parseInt(hit[1], 10);
         }
-        p.setChannel({
+        const payload = {
             channel: ch,
             bankIndex,
             program,
@@ -268,7 +269,11 @@ export class NativeSynthEngine {
             bank: ((route.bankMSB || 0) << 7) | (route.bankLSB || 0),
             volume: route.muted ? 0 : route.volume,
             pan: route.pan,
-        }).catch(() => {});
+        };
+        if (route.presetIndex != null && route.presetIndex >= 0) payload.presetIndex = route.presetIndex;
+        try {
+            await p.setChannel(payload);
+        } catch { /* 忽略 */ }
     }
 
     /** 下发路由表：原生 MIDI 插件据此直接发声，不再绕 WebView */
@@ -281,7 +286,7 @@ export class NativeSynthEngine {
                 const hit = String(r.soundBankId).match(/^native(\d+)$/);
                 if (hit) bankIndex = parseInt(hit[1], 10);
             }
-            return {
+            const row = {
                 deviceId: r.deviceId,
                 mac: r.deviceMac || '',
                 channel: clampCh(r.channel),
@@ -297,6 +302,8 @@ export class NativeSynthEngine {
                 bank: ((r.bankMSB || 0) << 7) | (r.bankLSB || 0),
                 volume: r.muted ? 0 : r.volume,
             };
+            if (r.presetIndex != null && r.presetIndex >= 0) row.presetIndex = r.presetIndex;
+            return row;
         });
         p.setRoutes({ routes: JSON.stringify(list) }).catch(() => {});
         let wet = 0;

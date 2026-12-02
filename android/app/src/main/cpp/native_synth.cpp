@@ -43,6 +43,7 @@ enum EventType {
     EV_NOTE_OFF,
     EV_CC,
     EV_PROGRAM,
+    EV_PRESET_INDEX,
     EV_BANK,
     EV_PITCH,
     EV_CH_VOLUME,
@@ -188,6 +189,9 @@ void applyEvent(tsf *f, const MidiEvent &e) {
             break;
         case EV_PROGRAM:
             tsf_channel_set_presetnumber(f, e.ch, e.a, e.b);
+            break;
+        case EV_PRESET_INDEX:
+            tsf_channel_set_presetindex(f, e.ch, e.a);
             break;
         case EV_BANK:
             tsf_channel_set_bank(f, e.ch, e.a);
@@ -484,14 +488,33 @@ static void append_ascii_to_jchars(const char *s, std::vector<jchar> &out) {
     for (; *s; s++) out.push_back((jchar)(unsigned char)*s);
 }
 
-static jstring make_preset_info_jstring(JNIEnv *env, const char *name, int bank, int program) {
+static jstring make_preset_info_jstring(JNIEnv *env, const char *name, int bank, int program, int bankIndex = -1,
+                                        int presetIndex = -1) {
     std::vector<jchar> units;
     append_loose_utf8_to_jchars((const unsigned char *)(name ? name : "Preset"), units);
     if (units.empty()) units.push_back('P');
-    char tail[32];
-    snprintf(tail, sizeof(tail), "|%d|%d", bank, program);
+    char tail[56];
+    if (bankIndex >= 0 && presetIndex >= 0) {
+        snprintf(tail, sizeof(tail), "|%d|%d|%d|%d", bank, program, bankIndex, presetIndex);
+    } else if (bankIndex >= 0) {
+        snprintf(tail, sizeof(tail), "|%d|%d|%d", bank, program, bankIndex);
+    } else snprintf(tail, sizeof(tail), "|%d|%d", bank, program);
     append_ascii_to_jchars(tail, units);
     return env->NewString(units.data(), (jsize)units.size());
+}
+
+static void collectPresetInfos(JNIEnv *env, int bankIndex, std::vector<jstring> &out) {
+    if (bankIndex < 0 || bankIndex >= (int)g_banks.size()) return;
+    if (g_banks[(size_t)bankIndex].ignored) return;
+    tsf *f = g_banks[(size_t)bankIndex].font;
+    if (!f) return;
+    const int n = tsf_get_presetcount(f);
+    for (int i = 0; i < n; i++) {
+        const char *name = tsf_get_presetname(f, i);
+        const struct tsf_preset *p = &f->presets[i];
+        jstring s = make_preset_info_jstring(env, name ? name : "Preset", (int)p->bank, (int)p->preset, bankIndex, i);
+        if (s) out.push_back(s);
+    }
 }
 
 } // namespace
@@ -623,6 +646,13 @@ JNIEXPORT void JNICALL Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeProgra
     pushEvent(e);
 }
 
+JNIEXPORT void JNICALL Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeSetChannelPresetIndex(JNIEnv *, jclass,
+                                                                                         jint ch, jint presetIndex) {
+    if (presetIndex < 0) return;
+    MidiEvent e{EV_PRESET_INDEX, ch & 15, presetIndex & 0x7FFF, 0, 0};
+    pushEvent(e);
+}
+
 JNIEXPORT void JNICALL Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeBankSelect(JNIEnv *, jclass, jint ch,
                                                                               jint bank) {
     MidiEvent e{EV_BANK, ch & 15, bank & 0x7FFF, 0, 0};
@@ -704,6 +734,26 @@ JNIEXPORT jstring JNICALL Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeGet
     const char *name = tsf_get_presetname(f, index);
     const struct tsf_preset *p = &f->presets[index];
     return make_preset_info_jstring(env, name ? name : "Preset", (int)p->bank, (int)p->preset);
+}
+
+/** 一次 JNI 返回全部预设（name|bank|program|bankIndex），避免 getPresets 数千次往返 */
+JNIEXPORT jobjectArray JNICALL Java_com_sf2ensemble_synth_SynthBridgePlugin_nativeGetAllPresetInfos(JNIEnv *env, jclass) {
+    std::vector<jstring> all;
+    const int bankCount = (int)g_banks.size();
+    if (!g_bankOrder.empty()) {
+        for (int o : g_bankOrder) collectPresetInfos(env, o, all);
+    } else {
+        for (int bi = 0; bi < bankCount; bi++) collectPresetInfos(env, bi, all);
+    }
+    jclass stringClass = env->FindClass("java/lang/String");
+    if (!stringClass) return nullptr;
+    jobjectArray arr = env->NewObjectArray((jsize)all.size(), stringClass, nullptr);
+    if (!arr) return nullptr;
+    for (size_t i = 0; i < all.size(); i++) {
+        env->SetObjectArrayElement(arr, (jsize)i, all[i]);
+        env->DeleteLocalRef(all[i]);
+    }
+    return arr;
 }
 
 } // extern "C"

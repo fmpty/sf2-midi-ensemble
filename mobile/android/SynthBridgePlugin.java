@@ -101,6 +101,8 @@ public class SynthBridgePlugin extends Plugin {
 
     public static native void nativeProgramChange(int channel, int program, int drum);
 
+    public static native void nativeSetChannelPresetIndex(int channel, int presetIndex);
+
     public static native void nativeBankSelect(int channel, int bank);
 
     public static native void nativePitchBend(int channel, int value);
@@ -133,6 +135,8 @@ public class SynthBridgePlugin extends Plugin {
 
     public static native String nativeGetPresetInfo(int bankIndex, int presetIndex);
 
+    public static native String[] nativeGetAllPresetInfos();
+
     /* -------------------------------- 路由 -------------------------------- */
 
     static final class Route {
@@ -147,6 +151,7 @@ public class SynthBridgePlugin extends Plugin {
         boolean isDrum;
         int bankIndex;
         int bank;
+        int presetIndex = -1;
         float volume = 1f;
         int appliedProgramSig = Integer.MIN_VALUE;
     }
@@ -221,14 +226,17 @@ public class SynthBridgePlugin extends Plugin {
                 | (r.isDrum ? 1 << 16 : 0)
                 | (r.bankIndex << 17)
                 | (r.bank << 25)
-                | ((clampChannel(r.channel) & 15) << 10);
+                | ((clampChannel(r.channel) & 15) << 10)
+                | ((r.presetIndex & 0xFFFF) << 11);
         if (r.appliedProgramSig == sig) return;
         r.appliedProgramSig = sig;
         nativeSetChannelBank(ch, r.bankIndex);
-        if (r.bank != 0) {
+        if (r.presetIndex >= 0) {
+            nativeSetChannelPresetIndex(ch, r.presetIndex);
+        } else {
             nativeBankSelect(ch, r.bank);
+            nativeProgramChange(ch, clamp(r.program, 0, 127), r.isDrum ? 1 : 0);
         }
-        nativeProgramChange(ch, clamp(r.program, 0, 127), r.isDrum ? 1 : 0);
         if (r.volume >= 0f) {
             nativeSetChannelVolume(ch, r.muted ? 0f : r.volume);
         }
@@ -445,6 +453,27 @@ public class SynthBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void syncBankIgnoredStates(final PluginCall call) {
+        if (!libOk) {
+            call.reject("原生合成库未加载");
+            return;
+        }
+        final String json = call.getString("ignored", "[]");
+        worker.execute(() -> {
+            try {
+                JSONArray arr = new JSONArray(json);
+                final int cap = nativeGetBankCount();
+                for (int i = 0; i < arr.length() && i < cap; i++) {
+                    nativeSetBankIgnored(i, arr.getBoolean(i));
+                }
+                call.resolve();
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "syncBankIgnoredStates failed");
+            }
+        });
+    }
+
+    @PluginMethod
     public void setBankIgnored(final PluginCall call) {
         if (!libOk) {
             call.reject("原生合成库未加载");
@@ -589,6 +618,7 @@ public class SynthBridgePlugin extends Plugin {
                         r.isDrum = o.optBoolean("isDrum", false);
                         r.bankIndex = o.optInt("bankIndex", 0);
                         r.bank = o.optInt("bank", 0);
+                        r.presetIndex = o.optInt("presetIndex", -1);
                         Double vol = o.optDouble("volume", 1.0d);
                         r.volume = vol == null ? 1.0f : vol.floatValue();
                         r.appliedProgramSig = Integer.MIN_VALUE;
@@ -610,12 +640,17 @@ public class SynthBridgePlugin extends Plugin {
         if (call.getData().has("bankIndex")) {
             nativeSetChannelBank(ch, call.getInt("bankIndex", 0));
         }
-        if (call.getData().has("program")) {
-            nativeProgramChange(ch, clamp(call.getInt("program", 0), 0, 127),
-                    call.getBoolean("isDrum", false) ? 1 : 0);
-        }
-        if (call.getData().has("bank")) {
-            nativeBankSelect(ch, call.getInt("bank", 0));
+        int presetIndex = call.getData().has("presetIndex") ? call.getInt("presetIndex", -1) : -1;
+        if (presetIndex >= 0) {
+            nativeSetChannelPresetIndex(ch, presetIndex);
+        } else {
+            if (call.getData().has("bank")) {
+                nativeBankSelect(ch, call.getInt("bank", 0));
+            }
+            if (call.getData().has("program")) {
+                nativeProgramChange(ch, clamp(call.getInt("program", 0), 0, 127),
+                        call.getBoolean("isDrum", false) ? 1 : 0);
+            }
         }
         if (call.getData().has("volume")) {
             Double v = call.getDouble("volume", Double.valueOf(1.0d));
@@ -637,35 +672,31 @@ public class SynthBridgePlugin extends Plugin {
         }
         worker.execute(() -> {
             try {
-                int bankCount = nativeGetBankCount();
                 JSArray arr = new JSArray();
-                int[] order = bankPriority.length > 0 ? bankPriority : null;
-                for (int o = 0; o < bankCount; o++) {
-                    int bankIndex = order != null && o < order.length ? order[o] : o;
-                    if (bankIndex < 0 || bankIndex >= bankCount) continue;
-                    int presetCount = nativeGetPresetCount(bankIndex);
-                    for (int i = 0; i < presetCount; i++) {
-                        String info;
-                        try {
-                            info = nativeGetPresetInfo(bankIndex, i);
-                        } catch (Throwable t) {
-                            android.util.Log.w("SynthBridge", "跳过无效预设 bank=" + bankIndex + " i=" + i, t);
-                            continue;
-                        }
+                String[] bulk = nativeGetAllPresetInfos();
+                if (bulk != null) {
+                    for (String info : bulk) {
                         if (info == null || info.isEmpty()) continue;
-                        String[] parts = info.split("\\|");
-                        if (parts.length < 3) continue;
-                        try {
-                            int bank = Integer.parseInt(parts[1]);
-                            JSObject preset = new JSObject();
-                            preset.put("name", parts[0]);
-                            preset.put("bankMSB", (bank >> 7) & 0x7f);
-                            preset.put("bankLSB", bank & 0x7f);
-                            preset.put("program", Integer.parseInt(parts[2]));
-                            preset.put("bankId", "native" + bankIndex);
-                            preset.put("isDrum", bank >= 128);
-                            arr.put(preset);
-                        } catch (NumberFormatException ignored) {
+                        JSObject preset = parsePresetInfoLine(info);
+                        if (preset != null) arr.put(preset);
+                    }
+                } else {
+                    int bankCount = nativeGetBankCount();
+                    int[] order = bankPriority.length > 0 ? bankPriority : null;
+                    for (int o = 0; o < bankCount; o++) {
+                        int bankIndex = order != null && o < order.length ? order[o] : o;
+                        if (bankIndex < 0 || bankIndex >= bankCount) continue;
+                        int presetCount = nativeGetPresetCount(bankIndex);
+                        for (int i = 0; i < presetCount; i++) {
+                            String info;
+                            try {
+                                info = nativeGetPresetInfo(bankIndex, i);
+                            } catch (Throwable t) {
+                                android.util.Log.w("SynthBridge", "跳过无效预设 bank=" + bankIndex + " i=" + i, t);
+                                continue;
+                            }
+                            JSObject preset = parsePresetInfoLine(info, bankIndex);
+                            if (preset != null) arr.put(preset);
                         }
                     }
                 }
@@ -695,6 +726,35 @@ public class SynthBridgePlugin extends Plugin {
     }
 
     /* ------------------------------ 内置音源 ------------------------------ */
+
+    private static JSObject parsePresetInfoLine(String info) {
+        return parsePresetInfoLine(info, -1);
+    }
+
+    private static JSObject parsePresetInfoLine(String info, int fallbackBankIndex) {
+        if (info == null || info.isEmpty()) return null;
+        String[] parts = info.split("\\|");
+        if (parts.length < 3) return null;
+        try {
+            int bank = Integer.parseInt(parts[1]);
+            int bankIndex = fallbackBankIndex;
+            int presetIndex = -1;
+            if (parts.length >= 4) bankIndex = Integer.parseInt(parts[3]);
+            if (parts.length >= 5) presetIndex = Integer.parseInt(parts[4]);
+            if (bankIndex < 0) return null;
+            JSObject preset = new JSObject();
+            preset.put("name", parts[0]);
+            preset.put("bankMSB", (bank >> 7) & 0x7f);
+            preset.put("bankLSB", bank & 0x7f);
+            preset.put("program", Integer.parseInt(parts[2]));
+            preset.put("bankId", "native" + bankIndex);
+            preset.put("isDrum", bank >= 128);
+            if (presetIndex >= 0) preset.put("presetIndex", presetIndex);
+            return preset;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
 
     private static String sanitizeImportName(String name) {
         if (name == null || name.isEmpty()) return "imported.sf2";

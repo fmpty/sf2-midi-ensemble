@@ -285,6 +285,7 @@ function defaultRoute(key, name, kind, channel) {
         bankMSB: 0,
         bankLSB: 0,
         isDrum: false,
+        presetIndex: -1,
         drumProgram: 0,
         volume: 1,
         pan: 0,
@@ -433,8 +434,24 @@ function syncAllEngineRoutes() {
     }
 }
 
-function applyRoute(route) {
+function resolveRoutePresetIndex(route) {
+    if (!route || !engine?.presets?.length) return;
+    if (route.presetIndex != null && route.presetIndex >= 0) return;
+    const bankId = route.soundBankId;
+    const prog = route.isDrum ? route.drumProgram : route.program;
+    const hit = engine.presets.find((p) => {
+        if (bankId && p.bankId !== bankId) return false;
+        if (!!p.isDrum !== !!route.isDrum) return false;
+        if ((p.bankMSB | 0) !== (route.bankMSB || 0)) return false;
+        if ((p.bankLSB | 0) !== (route.bankLSB || 0)) return false;
+        return (p.program | 0) === (prog | 0);
+    });
+    if (hit?.presetIndex != null && hit.presetIndex >= 0) route.presetIndex = hit.presetIndex;
+}
+
+async function applyRoute(route) {
     if (!engine.started) return;
+    if (engine.native) resolveRoutePresetIndex(route);
     route.muted = effectiveMuted(route);
     invalidateLiveRouteProgram(route.channel | 0);
     ensureLiveRouteProgram(route, applyRecordedProgramPatch);
@@ -446,12 +463,12 @@ function applyRoute(route) {
             restoreRecordedLayerProgramsOnEngine();
             return;
         }
-        engine.applyRoute({ ...route, channel: cap });
+        await engine.applyRoute({ ...route, channel: cap });
         pushRoutesToNative({ immediate: true });
         if (!shouldDeferTapeRestore()) restoreRecordedLayerProgramsOnEngine();
         return;
     }
-    engine.applyRoute(route);
+    await engine.applyRoute(route);
     pushRoutesToNative({ immediate: true });
     if (!isCapturing()) restoreRecordedLayerProgramsOnEngine();
 }
@@ -476,13 +493,13 @@ function midiRouteNativeEligible(r) {
 let routePushTimer = null;
 function pushRoutesToNative(options = {}) {
     if (!engine.native || !engine.setRoutes) return;
-    const flush = () => {
+    const flush = async () => {
         routePushTimer = null;
         const list = Object.values(state.routes).filter(midiRouteNativeEligible);
         if (engine.started) {
             for (const r of list) {
                 r.muted = effectiveMuted(r);
-                engine.applyRoute(r);
+                await engine.applyRoute(r);
             }
         }
         engine.setRoutes(list);
@@ -740,7 +757,7 @@ function dropAbsentMidiRoutes(devices, opts = {}) {
         const forced = opts.disconnectedMac ? normalizeMac(opts.disconnectedMac) : '';
         if (!forced) return false;
         let changed = false;
-        for (const r of Object.values(state.routes)) {
+    for (const r of Object.values(state.routes)) {
             if (r.kind !== 'midi') continue;
             const mac = normalizeMac(r.deviceMac) || normalizeMac(macFromDeviceId(r.deviceId));
             if (mac !== forced) continue;
@@ -1005,9 +1022,30 @@ function resolveRouteForDeviceId(deviceId) {
 
 /* ------------------------------ 界面渲染 ------------------------------ */
 
-function renderDevices() {
+let renderDevicesTimer = null;
+
+/** 用户正在设备卡里选乐器/通道等时，避免整卡重绘把原生下拉收回 */
+function deviceListEditing() {
+    const wrap = dom.devices;
+    if (!wrap) return false;
+    const ae = document.activeElement;
+    if (ae && wrap.contains(ae)) {
+        const tag = ae.tagName;
+        if (tag === 'SELECT') return true;
+        if (tag === 'INPUT' && ae.classList.contains('label-input')) return true;
+    }
+    return false;
+}
+
+function renderDevices(options = {}) {
     const wrap = dom.devices;
     if (!wrap) return;
+    if (!options.force && deviceListEditing()) {
+        clearTimeout(renderDevicesTimer);
+        renderDevicesTimer = setTimeout(() => renderDevices(options), 280);
+        return;
+    }
+    clearTimeout(renderDevicesTimer);
     wrap.innerHTML = '';
     const keys = state.order.filter((k) => state.routes[k]);
     for (const key of keys) {
@@ -1128,7 +1166,8 @@ function rowInstrument(r) {
 function presetOption(route, isDrum) {
     return (p) => {
         const prefix = p.bankId ? `${p.bankId}|` : '';
-        const value = `${prefix}${p.bankMSB}|${p.bankLSB}|${p.program}`;
+        const idx = p.presetIndex != null && p.presetIndex >= 0 ? `|${p.presetIndex}` : '';
+        const value = `${prefix}${p.bankMSB}|${p.bankLSB}|${p.program}${idx}`;
         const bankMatch = !p.bankId || route.soundBankId === p.bankId;
         const sel = bankMatch && !isDrum && !route.isDrum && route.bankMSB === p.bankMSB && route.bankLSB === p.bankLSB && route.program === p.program;
         const selD = bankMatch && isDrum && route.isDrum && route.drumProgram === p.program && route.bankMSB === p.bankMSB;
@@ -1149,6 +1188,7 @@ function applyInstrumentValue(route, raw) {
         route.bankLSB = Number(parts[2]);
         route.program = Number(parts[3]);
         route.isDrum = false;
+        route.presetIndex = parts.length >= 5 && parts[4] !== '' ? Number(parts[4]) : -1;
         return;
     }
     route.soundBankId = undefined;
@@ -1157,6 +1197,7 @@ function applyInstrumentValue(route, raw) {
     route.bankLSB = lsb;
     route.program = prog;
     route.isDrum = false;
+    route.presetIndex = -1;
 }
 
 function stepRouteInstrument(route, delta) {
@@ -1166,11 +1207,24 @@ function stepRouteInstrument(route, delta) {
         log(`鼓组：${drumKitChinese(route.drumProgram)}`, 'info');
     } else {
         route.program = (route.program + delta + 128) % 128;
+        route.presetIndex = -1;
         log(`乐器：${programLabel(route.program)}`, 'info');
     }
     applyRoute(route);
     saveConfig();
     renderDevices();
+}
+
+function onRouteDrumModeChange(route, isDrum) {
+    route.isDrum = !!isDrum;
+    route.presetIndex = -1;
+    if (route.isDrum) {
+        if (route.drumProgram == null) route.drumProgram = route.program || 0;
+    } else {
+        route.bankMSB = 0;
+        route.bankLSB = 0;
+        if (route.program == null) route.program = 0;
+    }
 }
 
 function applyDrumValue(route, raw) {
@@ -1181,9 +1235,11 @@ function applyDrumValue(route, raw) {
         route.bankLSB = Number(parts[2]);
         route.drumProgram = Number(parts[3]);
         route.isDrum = true;
+        route.presetIndex = parts.length >= 5 && parts[4] !== '' ? Number(parts[4]) : -1;
         return;
     }
     route.soundBankId = undefined;
+    route.presetIndex = -1;
     const [msb, lsb, prog] = parts.map(Number);
     route.bankMSB = msb;
     route.bankLSB = lsb;
@@ -1191,35 +1247,41 @@ function applyDrumValue(route, raw) {
     route.isDrum = true;
 }
 
+const ROUTE_SELECT_FIELDS = new Set(['instrument', 'drumProgram', 'channel', 'velocityCurve']);
+
 function wireCard(card, route) {
     card.querySelectorAll('[data-field]').forEach((input) => {
         const field = input.dataset.field;
+        const isSelect = input.tagName === 'SELECT';
         input.addEventListener('input', () => {
-            if (input.type === 'checkbox') route[field] = input.checked;
-            else if (field === 'instrument') applyInstrumentValue(route, input.value);
-            else if (field === 'drumProgram') applyDrumValue(route, input.value);
-            else if (field === 'channel') route.channel = Number(input.value);
+            if (isSelect || ROUTE_SELECT_FIELDS.has(field)) return;
+            if (input.type === 'checkbox') {
+                if (field === 'isDrum') onRouteDrumModeChange(route, input.checked);
+                else route[field] = input.checked;
+            }
             else if (typeof route[field] === 'number' || ['volume', 'pan', 'reverb', 'chorus', 'transpose', 'velocityGain'].includes(field)) {
                 route[field] = Number(input.value);
             } else route[field] = input.value;
             if (field === 'isDrum') renderDevices();
             applyAllRoutes();
-            if (field === 'instrument' || field === 'drumProgram' || field === 'isDrum' || field === 'channel') {
-                applyRoute(route);
-            }
+            if (field === 'isDrum') applyRoute(route);
             saveConfig();
             refreshCardValues(card, route);
         });
         input.addEventListener('change', () => {
             if (field === 'instrument') applyInstrumentValue(route, input.value);
             else if (field === 'drumProgram') applyDrumValue(route, input.value);
-            else if (field === 'isDrum') route.isDrum = input.checked;
-            if (field === 'instrument' || field === 'drumProgram' || field === 'isDrum' || field === 'channel') {
+            else if (field === 'channel') route.channel = Number(input.value);
+            else if (field === 'velocityCurve') route.velocityCurve = input.value;
+            else if (field === 'isDrum') onRouteDrumModeChange(route, input.checked);
+            else if (input.type === 'checkbox') route[field] = input.checked;
+            if (ROUTE_SELECT_FIELDS.has(field) || field === 'isDrum') {
+                applyAllRoutes();
                 applyRoute(route);
                 saveConfig();
                 refreshCardValues(card, route);
             }
-            if (field === 'isDrum') renderDevices();
+            if (field === 'isDrum') renderDevices({ force: true });
         });
     });
     card.querySelector('.label-input').addEventListener('input', (e) => {
@@ -1247,19 +1309,25 @@ function refreshCardValues(card, route) {
     }
 }
 
-function testRoute(route) {
+/** 路由移调：0 = 不对键盘音高再做偏移（屏幕琴最低键为 C3） */
+function routeMidiNote(route, note) {
+    const n = note | 0;
+    if (!route || route.isDrum) return Math.max(0, Math.min(127, n));
+    return Math.max(0, Math.min(127, n + (route.transpose || 0)));
+}
+
+async function testRoute(route) {
     if (!engine.started) { log('请先启动音频引擎', 'warn'); return; }
-    applyRoute(route);
-    const base = route.isDrum ? 38 : 60;
-    const notes = route.isDrum ? [38, 42, 46, 49] : [60, 64, 67, 72];
+    await applyRoute(route);
+    const notes = route.isDrum ? [38, 42, 46, 49] : [48, 52, 55, 60];
     notes.forEach((n, i) => {
         setTimeout(() => {
-            engine.noteOn(route.channel, n + (route.isDrum ? 0 : 0), 100);
-            flashActivity(route.key, n, 100);
-            setTimeout(() => engine.noteOff(route.channel, n), 320);
+            const midi = routeMidiNote(route, n);
+            engine.noteOn(route.channel, midi, 100);
+            flashActivity(route.key, midi, 100);
+            setTimeout(() => engine.noteOff(route.channel, midi), 320);
         }, i * 180);
     });
-    void base;
 }
 
 function flashActivity(key, note, velocity) {
@@ -1410,7 +1478,7 @@ function pianoPress(pointerId, keyEl, velocity = 100) {
     const prev = pianoActive.get(pointerId);
     if (prev && prev.el === keyEl) return;
     if (prev) pianoRelease(pointerId, true); // 滑奏换键：延迟一点再停，保证前一个音听得到
-    const note = Number(keyEl.dataset.note);
+    const note = routeMidiNote(route, Number(keyEl.dataset.note));
     // 快速滑回同一音高时会叠第二层 noteOn，旧 noteOff 又被跳过 → 余音嗡嗡
     engine.noteOff(route.channel, note);
     engine.noteOn(route.channel, note, velocity);
@@ -1581,6 +1649,60 @@ function bankPersistKey(b) {
     if (!b) return '';
     const path = (b.path && String(b.path).trim()) || '';
     return path || b.name || b.id;
+}
+
+/** 上次枚举的音色列表缓存：下次启动在 SF3 解析完成前先刷新乐器下拉 */
+async function saveBankPresetCache() {
+    if (!engine?.native || !engine.presets?.length) return;
+    const cache = (await apiGet('bankPresetCache')) || {};
+    const strip = ({ name, bankMSB, bankLSB, program, isDrum, presetIndex }) => ({
+        name, bankMSB, bankLSB, program, isDrum, presetIndex,
+    });
+    const byBank = new Map();
+    for (const p of engine.presets) {
+        if (!byBank.has(p.bankId)) byBank.set(p.bankId, []);
+        byBank.get(p.bankId).push(strip(p));
+    }
+    for (const b of engine.banks) {
+        const key = bankPersistKey(b);
+        if (!key) continue;
+        const presets = byBank.get(b.id);
+        if (presets?.length) cache[key] = { v: 1, presets };
+    }
+    await apiSet('bankPresetCache', cache);
+}
+
+async function primePresetsFromCache(refs) {
+    if (!engine?.native) return false;
+    const cache = await apiGet('bankPresetCache');
+    if (!cache || typeof cache !== 'object') return false;
+    const merged = [];
+    const builtin = engine.banks[0];
+    if (builtin) {
+        const k = bankPersistKey(builtin);
+        const entry = cache[k];
+        if (entry?.presets?.length) {
+            for (const p of entry.presets) merged.push({ ...p, bankId: 'native0' });
+        }
+    }
+    let idx = 1;
+    for (const ref of refs) {
+        if (!ref?.path) continue;
+        const entry = cache[ref.path];
+        if (entry?.presets?.length) {
+            const bankId = `native${idx}`;
+            for (const p of entry.presets) merged.push({ ...p, bankId });
+        }
+        idx++;
+    }
+    if (!merged.length) return false;
+    applyBankIgnoredFromState();
+    const ignoredIds = new Set(engine.banks.filter((b) => b.ignored).map((b) => b.id));
+    engine.presets = merged.filter((p) => !ignoredIds.has(p.bankId));
+    engine.emit('presets', engine.presets);
+    renderBanks();
+    renderDevices();
+    return true;
 }
 
 function activeBankCount() {
@@ -1795,9 +1917,12 @@ async function ensureEngine(retry = false) {
             }
             await restoreExternalBanks();
         } else {
+            const refs = (await apiGet('bankRefs')) || [];
+            if (refs.length) log('正在恢复外置音源（SF3 首次解析较慢，请稍候）…', 'info');
             await restoreNativeBanks();
         }
         await applyBankActiveState();
+        await saveBankPresetCache();
         updateStatus();
         void connectMidi();
     } catch (e) {
@@ -1836,18 +1961,19 @@ async function restoreExternalBanks() {
 /** Android 原生：按上次保存的本地路径重新 loadBank（文件在应用私有目录） */
 async function restoreNativeBanks() {
     const refs = (await apiGet('bankRefs')) || [];
+    applyBankIgnoredFromState();
     if (!refs.length) {
-        applyBankIgnoredFromState();
-        await applyBankActiveState();
         renderBanks();
         return;
     }
+    await primePresetsFromCache(refs);
     let n = 0;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     for (const ref of refs) {
         if (!ref.path) continue;
         const name = ref.name || String(ref.path).split('/').pop() || '音源';
         try {
-            const id = await engine.addBank(ref.path, name);
+            const id = await engine.addBank(ref.path, name, { refreshPresets: false });
             const bank = engine.banks.find((b) => b.id === id);
             if (bank) bank.path = ref.path;
             n++;
@@ -1856,8 +1982,10 @@ async function restoreNativeBanks() {
         }
     }
     applyBankIgnoredFromState();
-    await applyBankActiveState();
-    if (n > 0) log(`已恢复 ${n} 个外置音源`, 'ok');
+    if (n > 0) {
+        const ms = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+        log(`已恢复 ${n} 个外置音源（解析 ${ms} ms）`, 'ok');
+    }
     renderBanks();
     renderDevices();
 }
@@ -2586,6 +2714,12 @@ async function main() {
         'stat-voices', 'log', 'app-version', 'low-latency', 'tabs', 'dev-count'];
     ids.forEach((id) => { dom[camel(id)] = el(id); });
     dom.devices = el('device-list');
+    dom.devices?.addEventListener('focusout', (e) => {
+        const t = e.target;
+        if (!t?.matches?.('select[data-field], .label-input')) return;
+        clearTimeout(renderDevicesTimer);
+        renderDevicesTimer = setTimeout(() => renderDevices(), 100);
+    }, true);
 
     bindUI();
 
@@ -2644,7 +2778,11 @@ async function main() {
     vkb.attach();
     dom.kbdToggle.checked = true;
 
-    engine.on('presets', () => { renderDevices(); renderBanks(); });
+    engine.on('presets', () => {
+        renderDevices();
+        renderBanks();
+        void saveBankPresetCache();
+    });
     engine.on('bankError', (e) => log(`音源解析失败：${e && e.message}`, 'error'));
     engine.on('started', () => {
         dom.statusAudio.textContent = '运行中';

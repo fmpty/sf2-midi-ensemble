@@ -14,7 +14,8 @@ export class VirtualKeyboard {
     constructor(engine) {
         this.engine = engine;
         this.enabled = false;
-        this.octave = 4;
+        /** 移调 0 时键盘从 C3（MIDI 48）起 */
+        this.octave = 3;
         this.resolveRoute = () => null;
         this.onActivity = () => {};
         this.onTransposeChange = null;
@@ -44,7 +45,7 @@ export class VirtualKeyboard {
         if (off === undefined) return null;
         const route = this.resolveRoute();
         let note = this.baseNote() + off;
-        if (route && this.engine.native) note += route.transpose || 0;
+        if (route && !route.isDrum) note += route.transpose || 0;
         return Math.max(0, Math.min(127, note));
     }
 
